@@ -1,17 +1,18 @@
 
-
-
 import os
 import tempfile
 
 import cv2
 from fastapi import FastAPI, UploadFile, File, HTTPException
+
 from pose_detector import PoseDetector
+from movement_analyzer import analyze_movement
+
 
 app = FastAPI(
     title="Batting Analyzer API",
     description="Backend API for AI-powered cricket batting analysis",
-    version="1.0.0"
+    version="1.1.0"
 )
 
 
@@ -42,10 +43,12 @@ async def analyze_video(file: UploadFile = File(...)):
     detector = None
 
     try:
+        # Save uploaded video temporarily.
         with tempfile.NamedTemporaryFile(
             delete=False,
             suffix=".mp4"
         ) as temp_file:
+
             temp_path = temp_file.name
 
             while True:
@@ -56,6 +59,7 @@ async def analyze_video(file: UploadFile = File(...)):
 
                 temp_file.write(chunk)
 
+        # Open video.
         cap = cv2.VideoCapture(temp_path)
 
         if not cap.isOpened():
@@ -81,23 +85,36 @@ async def analyze_video(file: UploadFile = File(...)):
                 detail="Video must not exceed 2 minutes."
             )
 
+        # Initialize pose detector.
         detector = PoseDetector()
 
         sampled_frames = 0
         detected_frames = 0
+
         frame_interval = max(int(fps), 1)
 
         pose_frames = []
 
-        for frame_number in range(0, total_frames, frame_interval):
+        # Process approximately one frame per second.
+        for frame_number in range(
+            0,
+            total_frames,
+            frame_interval
+        ):
 
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
+            cap.set(
+                cv2.CAP_PROP_POS_FRAMES,
+                frame_number
+            )
+
             success, frame = cap.read()
 
             if not success:
                 break
 
-            timestamp_ms = int((frame_number / fps) * 1000)
+            timestamp_ms = int(
+                (frame_number / fps) * 1000
+            )
 
             pose_result = detector.detect_pose(
                 frame,
@@ -114,6 +131,10 @@ async def analyze_video(file: UploadFile = File(...)):
                     "landmarks": pose_result["landmarks"]
                 })
 
+        # DAY 5: Analyze batting-related body movements.
+        movement_results = analyze_movement(pose_frames)
+
+        # Return complete analysis.
         return {
             "status": "success",
             "filename": file.filename,
@@ -126,7 +147,11 @@ async def analyze_video(file: UploadFile = File(...)):
                 sampled_frames - detected_frames
             ),
             "pose_frames": pose_frames,
-            "message": "Video processed with pose detection."
+            "movement_analysis": movement_results,
+            "message": (
+                "Video processed with pose detection "
+                "and movement analysis."
+            )
         }
 
     finally:
