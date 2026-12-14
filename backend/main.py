@@ -6,13 +6,16 @@ import cv2
 from fastapi import FastAPI, UploadFile, File, HTTPException
 
 from pose_detector import PoseDetector
-from movement_analyzer import analyze_movement
+from movement_analyzer import (
+    analyze_movement,
+    validate_batting_video
+)
 
 
 app = FastAPI(
     title="Batting Analyzer API",
     description="Backend API for AI-powered cricket batting analysis",
-    version="1.1.0"
+    version="1.2.0"
 )
 
 
@@ -69,7 +72,9 @@ async def analyze_video(file: UploadFile = File(...)):
             )
 
         fps = cap.get(cv2.CAP_PROP_FPS)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        total_frames = int(
+            cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        )
 
         if fps <= 0 or total_frames <= 0:
             raise HTTPException(
@@ -131,8 +136,31 @@ async def analyze_video(file: UploadFile = File(...)):
                     "landmarks": pose_result["landmarks"]
                 })
 
-        # DAY 5: Analyze batting-related body movements.
-        movement_results = analyze_movement(pose_frames)
+        # DAY 6: Validate pose-data quality.
+        validation = validate_batting_video(
+            pose_frames,
+            sampled_frames
+        )
+
+        # Reject videos with insufficient pose data.
+        if not validation["valid"]:
+            return {
+                "status": "rejected",
+                "filename": file.filename,
+                "duration_seconds": round(duration, 2),
+                "sampled_frames": sampled_frames,
+                "pose_detected_frames": detected_frames,
+                "pose_not_detected_frames": (
+                    sampled_frames - detected_frames
+                ),
+                "validation": validation,
+                "message": validation["message"]
+            }
+
+        # DAY 5: Analyze movement after validation.
+        movement_results = analyze_movement(
+            pose_frames
+        )
 
         # Return complete analysis.
         return {
@@ -146,11 +174,12 @@ async def analyze_video(file: UploadFile = File(...)):
             "pose_not_detected_frames": (
                 sampled_frames - detected_frames
             ),
+            "validation": validation,
             "pose_frames": pose_frames,
             "movement_analysis": movement_results,
             "message": (
-                "Video processed with pose detection "
-                "and movement analysis."
+                "Human pose data passed quality validation. "
+                "Cricket batting activity has NOT been verified."
             )
         }
 

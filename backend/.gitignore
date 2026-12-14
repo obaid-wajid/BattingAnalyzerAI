@@ -1,3 +1,12 @@
 venv/
 __pycache__/
 *.py[cod]
+# Dataset video files
+backend/dataset/*.mp4
+backend/dataset/*.avi
+backend/dataset/*.mov
+
+# Python virtual environment
+backend/venv/
+# Dataset videos
+dataset/

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -9,15 +10,13 @@ import 'package:video_player/video_player.dart';
 import 'package:uuid/uuid.dart';
 import 'package:http/http.dart' as http;
 
+import 'analysis_screen.dart';
+
 // Custom MultipartRequest to stream bytes and calculate real-time upload progress
 class MultipartRequestWithProgress extends http.MultipartRequest {
   final void Function(int bytes, int totalBytes)? onProgress;
 
-  MultipartRequestWithProgress(
-    super.method,
-    super.url, {
-    this.onProgress,
-  });
+  MultipartRequestWithProgress(super.method, super.url, {this.onProgress});
 
   @override
   http.ByteStream finalize() {
@@ -325,8 +324,9 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       const cloudName = 'j6yqqxmw';
       const uploadPreset = 'batting_analyzer';
-      final uri =
-          Uri.parse('https://api.cloudinary.com/v1_1/$cloudName/video/upload');
+      final uri = Uri.parse(
+        'https://api.cloudinary.com/v1_1/$cloudName/video/upload',
+      );
 
       final client = http.Client();
       _activeHttpClient = client;
@@ -361,11 +361,14 @@ class _HomeScreenState extends State<HomeScreen> {
         final jsonResponse = jsonDecode(responseBody) as Map<String, dynamic>;
         uploadedSecureUrl = jsonResponse['secure_url'] as String?;
         uploadedPublicId = jsonResponse['public_id'] as String?;
-        detectedDuration = (jsonResponse['duration'] as num?)?.toDouble() ??
+        detectedDuration =
+            (jsonResponse['duration'] as num?)?.toDouble() ??
             (_videoDuration?.inSeconds.toDouble() ?? 0.0);
 
         if (uploadedSecureUrl == null || uploadedPublicId == null) {
-          throw Exception('Incomplete upload response received from Cloudinary.');
+          throw Exception(
+            'Incomplete upload response received from Cloudinary.',
+          );
         }
       } else {
         String errorMsg =
@@ -401,8 +404,7 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       const uuid = Uuid();
       final videoId = uuid.v4();
-      final durationValue =
-          detectedDuration ?? (_videoDuration?.inSeconds.toDouble() ?? 0.0);
+      final durationValue = detectedDuration;
 
       // Save fields to match Firestore schema & Recent Analyses readers
       await FirebaseFirestore.instance
@@ -411,17 +413,17 @@ class _HomeScreenState extends State<HomeScreen> {
           .collection('videos')
           .doc(videoId)
           .set({
-        'videoId': videoId,
-        'userId': user.uid,
-        'filename': _videoFileName ?? 'batting_video.mp4',
-        'fileName': _videoFileName ?? 'batting_video.mp4', // compatibility
-        'secure_url': uploadedSecureUrl,
-        'videoUrl': uploadedSecureUrl, // compatibility
-        'public_id': uploadedPublicId,
-        'duration': durationValue,
-        'uploadedAt': FieldValue.serverTimestamp(),
-        'status': 'uploaded',
-      });
+            'videoId': videoId,
+            'userId': user.uid,
+            'filename': _videoFileName ?? 'batting_video.mp4',
+            'fileName': _videoFileName ?? 'batting_video.mp4', // compatibility
+            'secure_url': uploadedSecureUrl,
+            'videoUrl': uploadedSecureUrl, // compatibility
+            'public_id': uploadedPublicId,
+            'duration': durationValue,
+            'uploadedAt': FieldValue.serverTimestamp(),
+            'status': 'uploaded',
+          });
 
       if (!mounted) return;
 
@@ -496,14 +498,58 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> _openReview({
+    required String videoId,
+    required String videoUrl,
+    required String fileName,
+    Map<String, dynamic>? analysis,
+  }) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => AnalysisScreen(
+          userId: user.uid,
+          videoId: videoId,
+          videoUrl: videoUrl,
+          fileName: fileName,
+          initial: analysis,
+        ),
+      ),
+    );
+
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Batting review saved.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  void _openCurrentReview() {
+    final videoId = _uploadedVideoId;
+    final videoUrl = _uploadedSecureUrl;
+    if (videoId == null || videoUrl == null) return;
+    _openReview(
+      videoId: videoId,
+      videoUrl: videoUrl,
+      fileName: _videoFileName ?? 'Batting Session',
+    );
+  }
+
   Future<void> _handleLogout(BuildContext context) async {
     if (_isUploading) {
       final confirm = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           backgroundColor: const Color(0xFF1E293B),
-          title: const Text('Upload in Progress',
-              style: TextStyle(color: Colors.white)),
+          title: const Text(
+            'Upload in Progress',
+            style: TextStyle(color: Colors.white),
+          ),
           content: const Text(
             'A video is currently uploading to Cloudinary. Logging out will cancel the upload. Do you wish to continue?',
             style: TextStyle(color: Colors.white70),
@@ -511,8 +557,10 @@ class _HomeScreenState extends State<HomeScreen> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(context).pop(false),
-              child:
-                  const Text('Cancel', style: TextStyle(color: Colors.white60)),
+              child: const Text(
+                'Cancel',
+                style: TextStyle(color: Colors.white60),
+              ),
             ),
             ElevatedButton(
               onPressed: () => Navigator.of(context).pop(true),
@@ -527,6 +575,8 @@ class _HomeScreenState extends State<HomeScreen> {
       if (confirm != true) return;
       _activeHttpClient?.close();
     }
+
+    if (!mounted) return;
 
     final shouldLogout = await showDialog<bool>(
       context: context,
@@ -543,7 +593,10 @@ class _HomeScreenState extends State<HomeScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white60)),
+            child: const Text(
+              'Cancel',
+              style: TextStyle(color: Colors.white60),
+            ),
           ),
           ElevatedButton(
             onPressed: () => Navigator.of(context).pop(true),
@@ -581,9 +634,7 @@ class _HomeScreenState extends State<HomeScreen> {
               decoration: BoxDecoration(
                 color: Colors.green.withOpacity(0.15),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: Colors.greenAccent.withOpacity(0.3),
-                ),
+                border: Border.all(color: Colors.greenAccent.withOpacity(0.3)),
               ),
               child: const Icon(
                 Icons.sports_cricket,
@@ -624,10 +675,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 padding: const EdgeInsets.all(18),
                 decoration: BoxDecoration(
                   gradient: const LinearGradient(
-                    colors: [
-                      Color(0xFF13271D),
-                      Color(0xFF0F1E2E),
-                    ],
+                    colors: [Color(0xFF13271D), Color(0xFF0F1E2E)],
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                   ),
@@ -775,10 +823,7 @@ class _HomeScreenState extends State<HomeScreen> {
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: Colors.green.withOpacity(0.15),
-              border: Border.all(
-                color: Colors.greenAccent,
-                width: 2,
-              ),
+              border: Border.all(color: Colors.greenAccent, width: 2),
             ),
             child: Center(
               child: _isProcessingVideo
@@ -807,35 +852,22 @@ class _HomeScreenState extends State<HomeScreen> {
           const Text(
             'Select a video of your batting session from gallery to inspect shot execution and stance.',
             textAlign: TextAlign.center,
-            style: TextStyle(
-              color: Colors.white60,
-              fontSize: 13,
-              height: 1.4,
-            ),
+            style: TextStyle(color: Colors.white60, fontSize: 13, height: 1.4),
           ),
           const SizedBox(height: 16),
 
           // Max duration badge
           Container(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 14,
-              vertical: 6,
-            ),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
             decoration: BoxDecoration(
               color: const Color(0xFF1F2937),
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: Colors.white12,
-              ),
+              border: Border.all(color: Colors.white12),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: const [
-                Icon(
-                  Icons.timer_outlined,
-                  size: 16,
-                  color: Colors.amberAccent,
-                ),
+                Icon(Icons.timer_outlined, size: 16, color: Colors.amberAccent),
                 SizedBox(width: 6),
                 Text(
                   'Maximum video duration: 2 minutes',
@@ -1074,9 +1106,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 color: Colors.black45,
               ),
               child: const Center(
-                child: CircularProgressIndicator(
-                  color: Colors.greenAccent,
-                ),
+                child: CircularProgressIndicator(color: Colors.greenAccent),
               ),
             ),
           ],
@@ -1173,8 +1203,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 decoration: BoxDecoration(
                   color: const Color(0xFF0F1E2E),
                   borderRadius: BorderRadius.circular(12),
-                  border:
-                      Border.all(color: Colors.greenAccent.withOpacity(0.3)),
+                  border: Border.all(
+                    color: Colors.greenAccent.withOpacity(0.3),
+                  ),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1221,7 +1252,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         minHeight: 8,
                         backgroundColor: Colors.white12,
                         valueColor: const AlwaysStoppedAnimation<Color>(
-                            Colors.greenAccent),
+                          Colors.greenAccent,
+                        ),
                       ),
                     ),
                   ],
@@ -1235,18 +1267,24 @@ class _HomeScreenState extends State<HomeScreen> {
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
               child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
                 decoration: BoxDecoration(
                   color: Colors.green.withOpacity(0.15),
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(
-                      color: Colors.greenAccent.withOpacity(0.4)),
+                    color: Colors.greenAccent.withOpacity(0.4),
+                  ),
                 ),
                 child: Row(
                   children: [
-                    const Icon(Icons.check_circle,
-                        color: Colors.greenAccent, size: 20),
+                    const Icon(
+                      Icons.check_circle,
+                      color: Colors.greenAccent,
+                      size: 20,
+                    ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Column(
@@ -1305,7 +1343,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     style: OutlinedButton.styleFrom(
                       foregroundColor: Colors.redAccent,
                       side: BorderSide(
-                          color: Colors.redAccent.withOpacity(0.4)),
+                        color: Colors.redAccent.withOpacity(0.4),
+                      ),
                       padding: const EdgeInsets.symmetric(vertical: 12),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(10),
@@ -1365,14 +1404,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
           const SizedBox(height: 12),
 
-          // Analyze Video Button (Disabled pending future AI analysis integration)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
             child: SizedBox(
               width: double.infinity,
               child: ElevatedButton.icon(
-                onPressed: null, // Kept disabled for now
+                onPressed: _isUploaded ? _openCurrentReview : null,
                 style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.greenAccent.shade700,
+                  foregroundColor: Colors.white,
                   disabledBackgroundColor: const Color(0xFF1E293B),
                   disabledForegroundColor: Colors.white38,
                   padding: const EdgeInsets.symmetric(vertical: 14),
@@ -1382,9 +1422,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 icon: const Icon(Icons.sports_cricket),
                 label: Text(
-                  _isUploaded
-                      ? 'ANALYZE VIDEO (CRICKET AI - COMING SOON)'
-                      : 'UPLOAD VIDEO TO ANALYZE',
+                  _isUploaded ? 'REVIEW BATTING' : 'UPLOAD VIDEO TO ANALYZE',
                   style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.bold,
@@ -1410,8 +1448,16 @@ class _HomeScreenState extends State<HomeScreen> {
           .collection('users')
           .doc(userId)
           .collection('videos')
+          .orderBy('uploadedAt', descending: true)
           .snapshots(),
       builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Text(
+            'Could not load sessions: ${snapshot.error}',
+            style: const TextStyle(color: Colors.redAccent),
+          );
+        }
+
         final docs = snapshot.data?.docs ?? [];
         final count = docs.length;
 
@@ -1440,10 +1486,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   child: Text(
                     '$count session${count == 1 ? '' : 's'}',
-                    style: const TextStyle(
-                      color: Colors.white60,
-                      fontSize: 12,
-                    ),
+                    style: const TextStyle(color: Colors.white60, fontSize: 12),
                   ),
                 ),
               ],
@@ -1461,87 +1504,115 @@ class _HomeScreenState extends State<HomeScreen> {
                   final data =
                       docs[index].data() as Map<String, dynamic>? ?? {};
                   // Read filename with fallback for both camelCase and lowercase
-                  final fileName = data['filename'] as String? ??
+                  final fileName =
+                      data['filename'] as String? ??
                       data['fileName'] as String? ??
                       'Batting Session';
                   final durationSec = data['duration'] as num? ?? 0;
                   final status = data['status'] as String? ?? 'uploaded';
                   final publicId = data['public_id'] as String? ?? '';
+                  final videoUrl =
+                      data['secure_url'] as String? ??
+                      data['videoUrl'] as String? ??
+                      '';
+                  final videoId = data['videoId'] as String? ?? docs[index].id;
+                  final analysis = data['analysis'] is Map
+                      ? Map<String, dynamic>.from(data['analysis'] as Map)
+                      : null;
+                  final score = analysis?['score'];
 
-                  return Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0F172A),
+                  return Material(
+                    color: Colors.transparent,
+                    child: InkWell(
                       borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: Colors.white.withOpacity(0.06)),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: Colors.green.withOpacity(0.15),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: const Icon(
-                            Icons.sports_cricket,
-                            color: Colors.greenAccent,
-                            size: 22,
+                      onTap: () => _openReview(
+                        videoId: videoId,
+                        videoUrl: videoUrl,
+                        fileName: fileName,
+                        analysis: analysis,
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0F172A),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: Colors.white.withOpacity(0.06),
                           ),
                         ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                fileName,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 14,
-                                ),
-                                overflow: TextOverflow.ellipsis,
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: Colors.green.withOpacity(0.15),
+                                borderRadius: BorderRadius.circular(10),
                               ),
-                              const SizedBox(height: 4),
-                              Row(
+                              child: const Icon(
+                                Icons.sports_cricket,
+                                color: Colors.greenAccent,
+                                size: 22,
+                              ),
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    '${durationSec.toInt()}s duration',
+                                    fileName,
                                     style: const TextStyle(
-                                      color: Colors.white54,
-                                      fontSize: 12,
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14,
                                     ),
+                                    overflow: TextOverflow.ellipsis,
                                   ),
-                                  const SizedBox(width: 8),
-                                  const Text('•',
-                                      style: TextStyle(color: Colors.white38)),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    status.toUpperCase(),
-                                    style: const TextStyle(
-                                      color: Colors.greenAccent,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
+                                  const SizedBox(height: 4),
+                                  Row(
+                                    children: [
+                                      Text(
+                                        '${durationSec.toInt()}s duration',
+                                        style: const TextStyle(
+                                          color: Colors.white54,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      const Text(
+                                        '•',
+                                        style: TextStyle(color: Colors.white38),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        score is num
+                                            ? 'SCORE ${score.toInt()}/5'
+                                            : status.toUpperCase(),
+                                        style: const TextStyle(
+                                          color: Colors.greenAccent,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  if (publicId.isNotEmpty) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      'Cloudinary: $publicId',
+                                      style: TextStyle(
+                                        color: Colors.white.withOpacity(0.35),
+                                        fontSize: 10,
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
                                     ),
-                                  ),
+                                  ],
                                 ],
                               ),
-                              if (publicId.isNotEmpty) ...[
-                                const SizedBox(height: 2),
-                                Text(
-                                  'Cloudinary: $publicId',
-                                  style: TextStyle(
-                                    color: Colors.white.withOpacity(0.35),
-                                    fontSize: 10,
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ],
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   );
                 },
@@ -1555,16 +1626,11 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildEmptyState(int count) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(
-        horizontal: 20,
-        vertical: 36,
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 36),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: Colors.white.withOpacity(0.06),
-        ),
+        border: Border.all(color: Colors.white.withOpacity(0.06)),
       ),
       child: Column(
         children: [
@@ -1593,11 +1659,7 @@ class _HomeScreenState extends State<HomeScreen> {
           const Text(
             'Upload your batting clip to see AI shot analysis, posture breakdowns, and metrics here.',
             textAlign: TextAlign.center,
-            style: TextStyle(
-              color: Colors.white38,
-              fontSize: 13,
-              height: 1.4,
-            ),
+            style: TextStyle(color: Colors.white38, fontSize: 13, height: 1.4),
           ),
         ],
       ),

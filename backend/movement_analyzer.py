@@ -80,6 +80,59 @@ def summarize(values):
     }
 
 
+def validate_batting_video(pose_frames, sampled_frames):
+    """
+    Checks whether enough human pose data exists for analysis.
+
+    This is a pose-quality check, NOT a cricket-shot classifier.
+    """
+
+    detected_frames = len(pose_frames)
+
+    detection_ratio = (
+        detected_frames / sampled_frames
+        if sampled_frames > 0
+        else 0
+    )
+
+    # Require at least 3 detected frames.
+    if detected_frames < 3:
+        return {
+            "valid": False,
+            "status": "insufficient_pose_data",
+            "message": (
+                "Not enough human body movement was detected. "
+                "Please upload a clearer video showing a person."
+            ),
+            "detected_frames": detected_frames,
+            "detection_ratio": round(detection_ratio, 2)
+        }
+
+    # Require at least 35% pose detection.
+    if detection_ratio < 0.35:
+        return {
+            "valid": False,
+            "status": "poor_pose_detection",
+            "message": (
+                "The person's body could not be detected consistently. "
+                "Please upload a clearer, full-body video."
+            ),
+            "detected_frames": detected_frames,
+            "detection_ratio": round(detection_ratio, 2)
+        }
+
+    return {
+        "valid": True,
+        "status": "pose_data_available",
+        "message": (
+            "Human movement data is available. "
+            "Cricket batting activity has not yet been verified."
+        ),
+        "detected_frames": detected_frames,
+        "detection_ratio": round(detection_ratio, 2),
+        "cricket_verified": False
+    }
+
 def analyze_movement(pose_frames):
     measurements = {
         "shoulder_line_tilt": [],
