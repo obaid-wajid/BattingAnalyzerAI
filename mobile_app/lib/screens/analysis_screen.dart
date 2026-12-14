@@ -34,7 +34,7 @@ class AnalysisScreen extends StatefulWidget {
 
 class _AnalysisScreenState extends State<AnalysisScreen> {
   // Change this IP if your PC's Wi-Fi IP changes.
-  static const String apiBaseUrl = 'http://192.168.100.7:8000';
+  static const String apiBaseUrl = 'http://192.168.100.6:8000';
 
   late final TextEditingController _notesController;
 
