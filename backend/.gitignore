@@ -9,4 +9,6 @@ backend/dataset/*.mov
 # Python virtual environment
 backend/venv/
 # Dataset videos
-dataset/
+!dataset/
+dataset/*
+!dataset/metadata.csv

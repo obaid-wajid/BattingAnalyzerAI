@@ -2,17 +2,21 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:image_picker/image_picker.dart';
-import 'package:video_player/video_player.dart';
-import 'package:uuid/uuid.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
+import 'package:uuid/uuid.dart';
+import 'package:video_player/video_player.dart';
 
+import '../analysis_firestore_data.dart';
+import '../backend_config.dart';
+import '../theme/app_theme.dart';
+import '../widgets/sports_ui_widgets.dart';
 import 'analysis_screen.dart';
 
-// Custom MultipartRequest to stream bytes and calculate real-time upload progress
+// Custom MultipartRequest to stream bytes and calculate real-time upload progress.
 class MultipartRequestWithProgress extends http.MultipartRequest {
   final void Function(int bytes, int totalBytes)? onProgress;
 
@@ -40,8 +44,17 @@ class MultipartRequestWithProgress extends http.MultipartRequest {
   }
 }
 
+class _VideoValidationException implements Exception {
+  const _VideoValidationException(this.message);
+
+  final String message;
+}
+
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.onOpenRecent, this.onOpenProfile});
+
+  final VoidCallback? onOpenRecent;
+  final VoidCallback? onOpenProfile;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -64,6 +77,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isUploading = false;
   double _uploadProgress = 0.0;
   bool _isUploaded = false;
+  bool _isVideoValidated = false;
   String? _uploadedVideoId;
   String? _uploadedPublicId;
   String? _uploadedSecureUrl;
@@ -106,17 +120,107 @@ class _HomeScreenState extends State<HomeScreen> {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
+  Future<void> _validateVideoBeforeUpload(File file, String fileName) async {
+    if (!BackendConfig.isConfigured) {
+      throw const _VideoValidationException(
+        'Backend URL is not configured. Set BACKEND_BASE_URL when running or building the app.',
+      );
+    }
+
+    final request = http.MultipartRequest(
+      'POST',
+      BackendConfig.endpoint('validate-video'),
+    );
+    request.files.add(
+      await http.MultipartFile.fromPath('file', file.path, filename: fileName),
+    );
+
+    late final http.StreamedResponse response;
+    late final String responseBody;
+    try {
+      response = await request.send().timeout(const Duration(minutes: 3));
+      responseBody = await response.stream.bytesToString().timeout(
+        const Duration(minutes: 3),
+      );
+    } on TimeoutException {
+      throw const _VideoValidationException(
+        'Cricket video validation timed out. Check the backend connection and try again.',
+      );
+    } on SocketException {
+      throw const _VideoValidationException(
+        'Could not reach the cricket validation service. Connect to the backend and try again.',
+      );
+    } on http.ClientException {
+      throw const _VideoValidationException(
+        'Could not reach the cricket validation service. Connect to the backend and try again.',
+      );
+    }
+
+    if (response.statusCode != 200) {
+      throw _VideoValidationException(
+        'Cricket validation failed (HTTP ${response.statusCode}). The video was not uploaded.',
+      );
+    }
+
+    late final dynamic decoded;
+    try {
+      decoded = jsonDecode(responseBody);
+    } on FormatException {
+      throw const _VideoValidationException(
+        'The cricket validation service returned an unreadable response. The video was not uploaded.',
+      );
+    }
+
+    if (decoded is! Map<String, dynamic>) {
+      throw const _VideoValidationException(
+        'The cricket validation service returned an invalid response. The video was not uploaded.',
+      );
+    }
+
+    final validation = decoded['validation'];
+    if (decoded['status'] == 'accepted' &&
+        validation is Map<String, dynamic> &&
+        validation['valid'] == true) {
+      return;
+    }
+
+    final message = decoded['message'];
+    throw _VideoValidationException(
+      message is String && message.isNotEmpty ? message : 'Cricket batting activity could not be verified. The video was not uploaded.',
+    );
+  }
+
+  String _displayName(User? user) {
+    final name = user?.displayName?.trim();
+    if (name != null && name.isNotEmpty) return name;
+
+    final email = user?.email;
+    if (email != null && email.contains('@')) {
+      return email.substring(0, email.indexOf('@'));
+    }
+
+    return 'Player';
+  }
+
+  String _formatSessionDate(dynamic value) {
+    if (value is Timestamp) {
+      final date = value.toDate();
+      return '${date.day}/${date.month}/${date.year}';
+    }
+    return 'Date unavailable';
+  }
+
   Future<void> _pickVideo() async {
-    if (_isUploading) {
+    if (_isUploading || _isProcessingVideo) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Cannot change video while upload is in progress.'),
-          behavior: SnackBarBehavior.floating,
+          content: Text('Wait for the current video operation to finish.'),
         ),
       );
       return;
     }
 
+    VideoPlayerController? tempController;
     try {
       final XFile? pickedFile = await _picker.pickVideo(
         source: ImageSource.gallery,
@@ -125,20 +229,33 @@ class _HomeScreenState extends State<HomeScreen> {
 
       if (pickedFile == null) return;
 
+      _disposeVideoController();
       setState(() {
         _isProcessingVideo = true;
         _videoErrorMessage = null;
+        _selectedVideoFile = null;
+        _videoFileName = null;
+        _videoDuration = null;
+        _videoFileSize = null;
+        _isVideoValidated = false;
+        _isUploaded = false;
+        _uploadProgress = 0.0;
+        _uploadedVideoId = null;
+        _uploadedPublicId = null;
+        _uploadedSecureUrl = null;
       });
 
       final file = File(pickedFile.path);
-      final tempController = VideoPlayerController.file(file);
+      final controller = VideoPlayerController.file(file);
+      tempController = controller;
 
-      await tempController.initialize();
-      final duration = tempController.value.duration;
+      await controller.initialize();
+      final duration = controller.value.duration;
 
       // Reject if video is longer than 2 minutes (120 seconds)
       if (duration.inSeconds > 120) {
-        await tempController.dispose();
+        await controller.dispose();
+        tempController = null;
         if (!mounted) return;
 
         final formattedLength = _formatDuration(duration);
@@ -159,17 +276,43 @@ class _HomeScreenState extends State<HomeScreen> {
                 Expanded(child: Text(errorMsg)),
               ],
             ),
-            backgroundColor: Colors.redAccent.shade700,
+            backgroundColor: AppColors.error,
             duration: const Duration(seconds: 4),
-            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        return;
+      }
+
+      try {
+        await _validateVideoBeforeUpload(
+          file,
+          pickedFile.name.isNotEmpty
+              ? pickedFile.name
+              : file.path.split(Platform.pathSeparator).last,
+        );
+      } on _VideoValidationException catch (error) {
+        await controller.dispose();
+        tempController = null;
+        if (!mounted) return;
+
+        setState(() {
+          _isProcessingVideo = false;
+          _videoErrorMessage = error.message;
+        });
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error.message),
+            backgroundColor: AppColors.error,
+            duration: const Duration(seconds: 5),
           ),
         );
         return;
       }
 
       // Valid video: clean up previous controller and set new one
-      _disposeVideoController();
-      _videoPlayerController = tempController;
+      _videoPlayerController = controller;
+      tempController = null;
       _videoPlayerController!.addListener(_videoListener);
 
       String sizeString = '';
@@ -190,6 +333,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _isProcessingVideo = false;
         _videoErrorMessage = null;
         _isPlaying = false;
+        _isVideoValidated = true;
         // Reset upload state for newly picked video
         _isUploading = false;
         _uploadProgress = 0.0;
@@ -200,20 +344,19 @@ class _HomeScreenState extends State<HomeScreen> {
       });
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
+        const SnackBar(
           content: Row(
-            children: const [
-              Icon(Icons.check_circle_outline, color: Colors.greenAccent),
+            children: [
+              Icon(Icons.check_circle_outline, color: AppColors.primaryAccent),
               SizedBox(width: 10),
-              Text('Batting video selected and ready for preview!'),
+              Text('Cricket batting video validated and ready!'),
             ],
           ),
-          backgroundColor: const Color(0xFF1E293B),
-          duration: const Duration(seconds: 2),
-          behavior: SnackBarBehavior.floating,
+          duration: Duration(seconds: 2),
         ),
       );
-    } catch (e) {
+    } catch (_) {
+      await tempController?.dispose();
       if (!mounted) return;
       setState(() {
         _isProcessingVideo = false;
@@ -223,19 +366,17 @@ class _HomeScreenState extends State<HomeScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(_videoErrorMessage!),
-          backgroundColor: Colors.redAccent.shade700,
-          behavior: SnackBarBehavior.floating,
+          backgroundColor: AppColors.error,
         ),
       );
     }
   }
 
   void _removeVideo() {
-    if (_isUploading) {
+    if (_isUploading || _isProcessingVideo) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Cannot remove video while upload is in progress.'),
-          behavior: SnackBarBehavior.floating,
+          content: Text('Cannot remove video while it is being processed.'),
         ),
       );
       return;
@@ -252,6 +393,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _isUploading = false;
       _uploadProgress = 0.0;
       _isUploaded = false;
+      _isVideoValidated = false;
       _uploadedVideoId = null;
       _uploadedPublicId = null;
       _uploadedSecureUrl = null;
@@ -260,9 +402,7 @@ class _HomeScreenState extends State<HomeScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         content: Text('Video removed.'),
-        backgroundColor: Color(0xFF1E293B),
         duration: Duration(seconds: 1),
-        behavior: SnackBarBehavior.floating,
       ),
     );
   }
@@ -286,12 +426,30 @@ class _HomeScreenState extends State<HomeScreen> {
     // Prevent duplicate upload taps while an upload is in progress
     if (_isUploading) return;
 
+    if (_isProcessingVideo) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Wait for cricket video validation to finish.'),
+        ),
+      );
+      return;
+    }
+
     if (_selectedVideoFile == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Please select a batting video first.'),
-          backgroundColor: Colors.redAccent,
-          behavior: SnackBarBehavior.floating,
+          backgroundColor: AppColors.error,
+        ),
+      );
+      return;
+    }
+
+    if (!_isVideoValidated) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Validate the cricket batting video before uploading.'),
+          backgroundColor: AppColors.error,
         ),
       );
       return;
@@ -303,8 +461,7 @@ class _HomeScreenState extends State<HomeScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('You must be logged in to upload video.'),
-          backgroundColor: Colors.redAccent,
-          behavior: SnackBarBehavior.floating,
+          backgroundColor: AppColors.error,
         ),
       );
       return;
@@ -390,9 +547,8 @@ class _HomeScreenState extends State<HomeScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(_videoErrorMessage!),
-          backgroundColor: Colors.redAccent.shade700,
+          backgroundColor: AppColors.error,
           duration: const Duration(seconds: 5),
-          behavior: SnackBarBehavior.floating,
         ),
       );
       return;
@@ -437,10 +593,10 @@ class _HomeScreenState extends State<HomeScreen> {
       });
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
+        const SnackBar(
           content: Row(
-            children: const [
-              Icon(Icons.check_circle, color: Colors.greenAccent),
+            children: [
+              Icon(Icons.check_circle, color: AppColors.primaryAccent),
               SizedBox(width: 10),
               Expanded(
                 child: Text(
@@ -450,9 +606,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ],
           ),
-          backgroundColor: const Color(0xFF13271D),
-          duration: const Duration(seconds: 4),
-          behavior: SnackBarBehavior.floating,
+          duration: Duration(seconds: 4),
         ),
       );
     } catch (e) {
@@ -475,7 +629,7 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               const Row(
                 children: [
-                  Icon(Icons.warning_amber_rounded, color: Colors.amberAccent),
+                  Icon(Icons.warning_amber_rounded, color: AppColors.orange),
                   SizedBox(width: 8),
                   Text(
                     'Cloudinary Succeeded, Firestore Failed',
@@ -490,9 +644,8 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ],
           ),
-          backgroundColor: Colors.orange.shade900,
+          backgroundColor: AppColors.surfaceElevated,
           duration: const Duration(seconds: 7),
-          behavior: SnackBarBehavior.floating,
         ),
       );
     }
@@ -502,7 +655,7 @@ class _HomeScreenState extends State<HomeScreen> {
     required String videoId,
     required String videoUrl,
     required String fileName,
-    Map<String, dynamic>? analysis,
+    Map<String, dynamic>? initial,
   }) async {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
@@ -514,18 +667,14 @@ class _HomeScreenState extends State<HomeScreen> {
           videoId: videoId,
           videoUrl: videoUrl,
           fileName: fileName,
-          initial: analysis,
+          initial: initial,
         ),
       ),
     );
 
     if (saved == true && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Batting review saved.'),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Batting review saved.')));
     }
   }
 
@@ -545,27 +694,20 @@ class _HomeScreenState extends State<HomeScreen> {
       final confirm = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          backgroundColor: const Color(0xFF1E293B),
-          title: const Text(
-            'Upload in Progress',
-            style: TextStyle(color: Colors.white),
-          ),
+          title: const Text('Upload in Progress'),
           content: const Text(
             'A video is currently uploading to Cloudinary. Logging out will cancel the upload. Do you wish to continue?',
-            style: TextStyle(color: Colors.white70),
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(context).pop(false),
-              child: const Text(
-                'Cancel',
-                style: TextStyle(color: Colors.white60),
-              ),
+              child: const Text('Cancel'),
             ),
             ElevatedButton(
               onPressed: () => Navigator.of(context).pop(true),
               style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.redAccent.shade700,
+                backgroundColor: AppColors.error,
+                foregroundColor: Colors.white,
               ),
               child: const Text('Log Out Anyway'),
             ),
@@ -581,27 +723,19 @@ class _HomeScreenState extends State<HomeScreen> {
     final shouldLogout = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
-        title: const Text(
-          'Log Out',
-          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-        ),
+        title: const Text('Log Out'),
         content: const Text(
           'Are you sure you want to log out of Batting Analyzer AI?',
-          style: TextStyle(color: Colors.white70),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
-            child: const Text(
-              'Cancel',
-              style: TextStyle(color: Colors.white60),
-            ),
+            child: const Text('Cancel'),
           ),
           ElevatedButton(
             onPressed: () => Navigator.of(context).pop(true),
             style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.redAccent.shade700,
+              backgroundColor: AppColors.error,
               foregroundColor: Colors.white,
             ),
             child: const Text('Log Out'),
@@ -619,176 +753,146 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final user = FirebaseAuth.instance.currentUser;
-    final userEmail = user?.email ?? 'Player';
+    final displayName = _displayName(user);
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0A0F1D), // Dark navy/black background
+      backgroundColor: AppColors.background,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0F172A),
+        backgroundColor: AppColors.background,
         elevation: 0,
         centerTitle: false,
-        title: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(6),
-              decoration: BoxDecoration(
-                color: Colors.green.withOpacity(0.15),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: Colors.greenAccent.withOpacity(0.3)),
+        titleSpacing: AppSpacing.lg,
+        title: InkWell(
+          onTap: widget.onOpenProfile,
+          borderRadius: BorderRadius.circular(24),
+          child: Row(
+            children: [
+              CircleAvatar(
+                radius: 19,
+                backgroundColor: AppColors.surfaceElevated,
+                child: Text(
+                  displayName.substring(0, 1).toUpperCase(),
+                  style: const TextStyle(
+                    color: AppColors.cyan,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
               ),
-              child: const Icon(
-                Icons.sports_cricket,
-                color: Colors.greenAccent,
-                size: 20,
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'PLAYER DASHBOARD',
+                      style: TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                    Text(
+                      displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(width: 10),
-            const Text(
-              'BATTING ANALYZER AI',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 1.2,
-                color: Colors.white,
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.logout, color: Colors.white70),
-            tooltip: 'Logout',
-            onPressed: () => _handleLogout(context),
+          Padding(
+            padding: const EdgeInsets.only(right: AppSpacing.md),
+            child: Material(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () => _handleLogout(context),
+                child: Container(
+                  padding: const EdgeInsets.all(9),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: AppColors.border),
+                  ),
+                  child: const Icon(
+                    Icons.logout_rounded,
+                    color: AppColors.textSecondary,
+                    size: 20,
+                  ),
+                ),
+              ),
+            ),
           ),
         ],
       ),
       body: SafeArea(
         child: SingleChildScrollView(
           physics: const BouncingScrollPhysics(),
-          padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 16.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Welcome Card
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(18),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [Color(0xFF13271D), Color(0xFF0F1E2E)],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: Colors.greenAccent.withOpacity(0.25),
-                  ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        CircleAvatar(
-                          radius: 20,
-                          backgroundColor: Colors.green.withOpacity(0.2),
-                          child: const Icon(
-                            Icons.person,
-                            color: Colors.greenAccent,
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.lg,
+            vertical: AppSpacing.md,
+          ),
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 620),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildUploadPromptCard(),
+                  const SizedBox(height: AppSpacing.md),
+                  if (_videoErrorMessage != null) ...[
+                    AppCard(
+                      margin: const EdgeInsets.only(bottom: AppSpacing.md),
+                      padding: const EdgeInsets.all(14),
+                      borderRadius: 14,
+                      backgroundColor: AppColors.error.withValues(alpha: 0.12),
+                      borderColor: AppColors.error.withValues(alpha: 0.45),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Icon(
+                            Icons.warning_amber_rounded,
+                            color: AppColors.error,
                             size: 22,
                           ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text(
-                                'Welcome back,',
-                                style: TextStyle(
-                                  color: Colors.white60,
-                                  fontSize: 13,
-                                ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              _videoErrorMessage!,
+                              style: const TextStyle(
+                                color: AppColors.textPrimary,
+                                fontSize: 13,
+                                height: 1.35,
                               ),
-                              Text(
-                                userEmail,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Select and upload your cricket batting video to analyze stance, stroke execution, and posture.',
-                      style: TextStyle(
-                        color: Colors.white70,
-                        fontSize: 13,
-                        height: 1.4,
+                        ],
                       ),
                     ),
                   ],
-                ),
+                  if (_selectedVideoFile != null) ...[
+                    _buildVideoPreviewCard(),
+                    const SizedBox(height: AppSpacing.lg),
+                  ],
+                  _buildRecordingTipsCard(),
+                  const SizedBox(height: AppSpacing.lg),
+                  _buildRecentAnalysesSection(user?.uid),
+                  const SizedBox(height: AppSpacing.lg),
+                ],
               ),
-
-              const SizedBox(height: 24),
-
-              // Error notification if selection or upload failed
-              if (_videoErrorMessage != null) ...[
-                Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.only(bottom: 16),
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: Colors.red.withOpacity(0.12),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: Colors.redAccent.withOpacity(0.4),
-                    ),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Icon(
-                        Icons.warning_amber_rounded,
-                        color: Colors.redAccent,
-                        size: 22,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          _videoErrorMessage!,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            height: 1.3,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-
-              // Video Section: Either Upload Prompt Card or Playable Preview Card
-              if (_selectedVideoFile == null)
-                _buildUploadPromptCard()
-              else
-                _buildVideoPreviewCard(),
-
-              const SizedBox(height: 30),
-
-              // Recent Analyses Section (Listens to Firestore metadata)
-              _buildRecentAnalysesSection(user?.uid),
-
-              const SizedBox(height: 24),
-            ],
+            ),
           ),
         ),
       ),
@@ -797,130 +901,233 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // Upload Batting Video Card
   Widget _buildUploadPromptCard() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        color: const Color(0xFF111827),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: Colors.greenAccent.withOpacity(0.4),
-          width: 1.5,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.green.withOpacity(0.1),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          ),
+    return AppCard(
+      padding: EdgeInsets.zero,
+      borderRadius: 22,
+      borderColor: AppColors.purple.withValues(alpha: 0.55),
+      gradient: LinearGradient(
+        colors: [
+          AppColors.purple.withValues(alpha: 0.9),
+          AppColors.blue.withValues(alpha: 0.82),
+          AppColors.surface,
         ],
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
       ),
-      child: Column(
+      child: Stack(
         children: [
-          Container(
-            width: 80,
-            height: 80,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: Colors.green.withOpacity(0.15),
-              border: Border.all(color: Colors.greenAccent, width: 2),
-            ),
-            child: Center(
-              child: _isProcessingVideo
-                  ? const CircularProgressIndicator(
-                      color: Colors.greenAccent,
-                      strokeWidth: 3,
-                    )
-                  : const Icon(
-                      Icons.video_call_rounded,
-                      size: 42,
-                      color: Colors.greenAccent,
-                    ),
+          Positioned(
+            right: 12,
+            top: 16,
+            child: Icon(
+              Icons.sports_cricket_rounded,
+              size: 104,
+              color: Colors.white.withValues(alpha: 0.10),
             ),
           ),
-          const SizedBox(height: 16),
-          const Text(
-            'Upload Batting Video',
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: 22,
-              fontWeight: FontWeight.bold,
-              letterSpacing: 0.5,
-            ),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Select a video of your batting session from gallery to inspect shot execution and stance.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white60, fontSize: 13, height: 1.4),
-          ),
-          const SizedBox(height: 16),
-
-          // Max duration badge
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            decoration: BoxDecoration(
-              color: const Color(0xFF1F2937),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white12),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: const [
-                Icon(Icons.timer_outlined, size: 16, color: Colors.amberAccent),
-                SizedBox(width: 6),
-                Text(
-                  'Maximum video duration: 2 minutes',
+          Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const StatusPill(
+                  label: 'AI-POWERED BATTING REVIEW',
+                  color: AppColors.primaryAccent,
+                  icon: Icons.bolt_rounded,
+                ),
+                const SizedBox(height: 15),
+                const Text(
+                  'Your next shot,\nanalyzed',
+                  style: TextStyle(
+                    color: AppColors.textPrimary,
+                    fontSize: 25,
+                    height: 1.08,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: -0.3,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Turn a practice clip into clear batting insights.',
                   style: TextStyle(
                     color: Colors.white70,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
+                    fontSize: 13,
+                    height: 1.4,
                   ),
+                ),
+                const SizedBox(height: 18),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(15),
+                  child: CustomPaint(
+                    foregroundPainter: _DashedRoundedBorderPainter(
+                      color: AppColors.cyan.withValues(alpha: 0.72),
+                    ),
+                    child: Material(
+                      color: AppColors.background.withValues(alpha: 0.28),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(15),
+                        onTap:
+                            _selectedVideoFile == null &&
+                                !_isProcessingVideo &&
+                                !_isUploading
+                            ? _pickVideo
+                            : null,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 15,
+                            vertical: 16,
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 42,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  color: AppColors.cyan.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Center(
+                                  child: _isProcessingVideo
+                                      ? const SizedBox(
+                                          width: 20,
+                                          height: 20,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: AppColors.cyan,
+                                          ),
+                                        )
+                                      : Icon(
+                                          _selectedVideoFile == null
+                                              ? Icons.cloud_upload_outlined
+                                              : Icons.check_circle_outline,
+                                          color: _selectedVideoFile == null
+                                              ? AppColors.cyan
+                                              : AppColors.primaryAccent,
+                                          size: 23,
+                                        ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _isProcessingVideo
+                                          ? 'Preparing your video'
+                                          : _selectedVideoFile == null
+                                          ? 'Select a batting video'
+                                          : 'Video selected',
+                                      style: const TextStyle(
+                                        color: AppColors.textPrimary,
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      _selectedVideoFile == null
+                                          ? 'Tap to browse your gallery'
+                                          : 'Preview and manage your clip below',
+                                      style: const TextStyle(
+                                        color: AppColors.textSecondary,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (_selectedVideoFile == null &&
+                                  !_isProcessingVideo)
+                                const Icon(
+                                  Icons.arrow_forward_rounded,
+                                  color: AppColors.cyan,
+                                  size: 20,
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const StatusPill(
+                  label: 'VIDEOS UP TO 2 MINUTES',
+                  color: AppColors.orange,
+                  icon: Icons.timer_outlined,
                 ),
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
 
-          const SizedBox(height: 20),
-
-          // Action Button
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: _isProcessingVideo ? null : _pickVideo,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.greenAccent.shade700,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                elevation: 2,
+  Widget _buildRecordingTipsCard() {
+    return AppCard(
+      padding: const EdgeInsets.all(16),
+      borderRadius: 18,
+      backgroundColor: AppColors.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(
+                Icons.lightbulb_outline_rounded,
+                color: AppColors.orange,
+                size: 20,
               ),
-              icon: _isProcessingVideo
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
-                      ),
-                    )
-                  : const Icon(Icons.video_library_outlined),
-              label: Text(
-                _isProcessingVideo
-                    ? 'VERIFYING DURATION...'
-                    : 'SELECT FROM GALLERY',
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: 1.1,
+              SizedBox(width: 9),
+              Text(
+                'Recording Tips',
+                style: TextStyle(
+                  color: AppColors.textPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
-            ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _buildRecordingTip(
+            Icons.center_focus_strong_outlined,
+            'Keep your full body and bat in frame.',
+          ),
+          const SizedBox(height: 9),
+          _buildRecordingTip(
+            Icons.stay_current_landscape_rounded,
+            'Use a steady, landscape camera angle.',
+          ),
+          const SizedBox(height: 9),
+          _buildRecordingTip(
+            Icons.wb_sunny_outlined,
+            'Record in clear light at normal speed.',
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildRecordingTip(IconData icon, String text) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, size: 16, color: AppColors.cyan),
+        const SizedBox(width: 9),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: AppColors.textSecondary,
+              fontSize: 12,
+              height: 1.35,
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -929,25 +1136,14 @@ class _HomeScreenState extends State<HomeScreen> {
     final controller = _videoPlayerController;
     final isInitialized = controller != null && controller.value.isInitialized;
 
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        color: const Color(0xFF111827),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: _isUploaded
-              ? Colors.greenAccent
-              : Colors.greenAccent.withOpacity(0.5),
-          width: 1.5,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.green.withOpacity(0.12),
-            blurRadius: 18,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
+    final statusColor = _isUploaded
+        ? AppColors.primaryAccent
+        : (_isUploading ? AppColors.orange : AppColors.cyan);
+
+    return AppCard(
+      padding: EdgeInsets.zero,
+      borderRadius: 20,
+      borderColor: statusColor.withValues(alpha: 0.5),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -957,51 +1153,35 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Row(
               children: [
                 Container(
-                  padding: const EdgeInsets.all(6),
+                  padding: const EdgeInsets.all(7),
                   decoration: BoxDecoration(
-                    color: Colors.greenAccent.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(8),
+                    color: statusColor.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(10),
                   ),
-                  child: const Icon(
+                  child: Icon(
                     Icons.play_circle_fill_rounded,
-                    color: Colors.greenAccent,
+                    color: statusColor,
                     size: 20,
                   ),
                 ),
                 const SizedBox(width: 10),
-                const Text(
-                  'Video Selected',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
+                const Expanded(
+                  child: Text(
+                    'Video Selected',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: AppColors.textPrimary,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
-                const Spacer(),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _isUploaded
-                        ? Colors.green.withOpacity(0.3)
-                        : Colors.green.withOpacity(0.2),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: Colors.greenAccent.withOpacity(0.4),
-                    ),
-                  ),
-                  child: Text(
-                    _isUploaded
-                        ? 'Uploaded'
-                        : (_isUploading ? 'Uploading...' : 'Ready'),
-                    style: const TextStyle(
-                      color: Colors.greenAccent,
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
+                const SizedBox(width: 8),
+                StatusPill(
+                  label: _isUploaded
+                      ? 'UPLOADED'
+                      : (_isUploading ? 'UPLOADING' : 'READY'),
+                  color: statusColor,
                 ),
               ],
             ),
@@ -1014,6 +1194,7 @@ class _HomeScreenState extends State<HomeScreen> {
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(14),
                 color: Colors.black,
+                border: Border.all(color: AppColors.border),
               ),
               clipBehavior: Clip.antiAlias,
               child: Stack(
@@ -1041,16 +1222,16 @@ class _HomeScreenState extends State<HomeScreen> {
                               padding: const EdgeInsets.all(14),
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                color: Colors.black.withOpacity(0.65),
+                                color: Colors.black.withValues(alpha: 0.7),
                                 border: Border.all(
-                                  color: Colors.greenAccent,
+                                  color: AppColors.primaryAccent,
                                   width: 2,
                                 ),
                               ),
                               child: const Icon(
                                 Icons.play_arrow_rounded,
                                 size: 44,
-                                color: Colors.greenAccent,
+                                color: AppColors.primaryAccent,
                               ),
                             ),
                           ),
@@ -1091,9 +1272,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 allowScrubbing: true,
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 colors: const VideoProgressColors(
-                  playedColor: Colors.greenAccent,
+                  playedColor: AppColors.primaryAccent,
                   bufferedColor: Colors.white24,
-                  backgroundColor: Colors.white12,
+                  backgroundColor: AppColors.border,
                 ),
               ),
             ),
@@ -1106,7 +1287,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 color: Colors.black45,
               ),
               child: const Center(
-                child: CircularProgressIndicator(color: Colors.greenAccent),
+                child: CircularProgressIndicator(color: AppColors.cyan),
               ),
             ),
           ],
@@ -1117,8 +1298,9 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: const Color(0xFF1E293B),
-                borderRadius: BorderRadius.circular(12),
+                color: AppColors.surfaceElevated,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: AppColors.border),
               ),
               child: Column(
                 children: [
@@ -1126,7 +1308,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     children: [
                       const Icon(
                         Icons.movie_outlined,
-                        color: Colors.greenAccent,
+                        color: AppColors.cyan,
                         size: 20,
                       ),
                       const SizedBox(width: 10),
@@ -1134,7 +1316,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: Text(
                           _videoFileName ?? 'batting_video.mp4',
                           style: const TextStyle(
-                            color: Colors.white,
+                            color: AppColors.textPrimary,
                             fontSize: 14,
                             fontWeight: FontWeight.w600,
                           ),
@@ -1143,51 +1325,58 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ],
                   ),
-                  const Divider(color: Colors.white12, height: 18),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Row(
-                        children: [
-                          const Icon(
-                            Icons.access_time_rounded,
-                            size: 16,
-                            color: Colors.amberAccent,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            _videoDuration != null
-                                ? '${_formatDuration(_videoDuration!)} / 02:00'
-                                : '--:--',
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (_videoFileSize != null &&
-                          _videoFileSize!.isNotEmpty) ...[
+                  const Divider(height: 18),
+                  SizedBox(
+                    width: double.infinity,
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      spacing: 12,
+                      runSpacing: 6,
+                      children: [
                         Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
                             const Icon(
-                              Icons.data_usage_rounded,
+                              Icons.access_time_rounded,
                               size: 16,
-                              color: Colors.lightBlueAccent,
+                              color: AppColors.orange,
                             ),
                             const SizedBox(width: 6),
                             Text(
-                              _videoFileSize!,
+                              _videoDuration != null
+                                  ? '${_formatDuration(_videoDuration!)} / 02:00'
+                                  : '--:--',
                               style: const TextStyle(
-                                color: Colors.white70,
+                                color: AppColors.textSecondary,
                                 fontSize: 13,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                           ],
                         ),
+                        if (_videoFileSize != null &&
+                            _videoFileSize!.isNotEmpty)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.data_usage_rounded,
+                                size: 16,
+                                color: AppColors.cyan,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                _videoFileSize!,
+                                style: const TextStyle(
+                                  color: AppColors.textSecondary,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
                       ],
-                    ],
+                    ),
                   ),
                 ],
               ),
@@ -1201,45 +1390,50 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF0F1E2E),
-                  borderRadius: BorderRadius.circular(12),
+                  color: AppColors.background,
+                  borderRadius: BorderRadius.circular(14),
                   border: Border.all(
-                    color: Colors.greenAccent.withOpacity(0.3),
+                    color: AppColors.orange.withValues(alpha: 0.45),
                   ),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Row(
-                          children: const [
-                            SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.greenAccent,
+                        const Expanded(
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: AppColors.orange,
+                                ),
                               ),
-                            ),
-                            SizedBox(width: 8),
-                            Text(
-                              'Uploading to Cloudinary...',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
+                              SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  'Uploading to Cloudinary...',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: AppColors.textPrimary,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
+                        const SizedBox(width: 8),
                         Text(
                           '${(_uploadProgress * 100).toInt()}%',
                           style: const TextStyle(
-                            color: Colors.greenAccent,
+                            color: AppColors.orange,
                             fontSize: 14,
-                            fontWeight: FontWeight.bold,
+                            fontWeight: FontWeight.w800,
                           ),
                         ),
                       ],
@@ -1250,9 +1444,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: LinearProgressIndicator(
                         value: _uploadProgress,
                         minHeight: 8,
-                        backgroundColor: Colors.white12,
+                        backgroundColor: AppColors.border,
                         valueColor: const AlwaysStoppedAnimation<Color>(
-                          Colors.greenAccent,
+                          AppColors.orange,
                         ),
                       ),
                     ),
@@ -1272,20 +1466,20 @@ class _HomeScreenState extends State<HomeScreen> {
                   vertical: 10,
                 ),
                 decoration: BoxDecoration(
-                  color: Colors.green.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(10),
+                  color: AppColors.secondaryAccent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
                   border: Border.all(
-                    color: Colors.greenAccent.withOpacity(0.4),
+                    color: AppColors.secondaryAccent.withValues(alpha: 0.45),
                   ),
                 ),
                 child: Row(
                   children: [
                     const Icon(
-                      Icons.check_circle,
-                      color: Colors.greenAccent,
+                      Icons.check_circle_rounded,
+                      color: AppColors.secondaryAccent,
                       size: 20,
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 10),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1293,16 +1487,16 @@ class _HomeScreenState extends State<HomeScreen> {
                           const Text(
                             'Uploaded to Cloudinary & Saved in Firestore',
                             style: TextStyle(
-                              color: Colors.white,
+                              color: AppColors.textPrimary,
                               fontSize: 13,
-                              fontWeight: FontWeight.bold,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
                           if (_uploadedPublicId != null)
                             Text(
                               'Cloudinary ID: $_uploadedPublicId',
                               style: const TextStyle(
-                                color: Colors.white54,
+                                color: AppColors.textSecondary,
                                 fontSize: 11,
                               ),
                               overflow: TextOverflow.ellipsis,
@@ -1322,36 +1516,20 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Row(
               children: [
                 Expanded(
-                  child: OutlinedButton.icon(
+                  child: SecondaryActionButton(
+                    label: 'Change Video',
+                    icon: Icons.refresh_rounded,
                     onPressed: _isUploading ? null : _pickVideo,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.white,
-                      side: const BorderSide(color: Colors.white24),
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                    ),
-                    icon: const Icon(Icons.refresh, size: 18),
-                    label: const Text('Change Video'),
                   ),
                 ),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: OutlinedButton.icon(
+                  child: SecondaryActionButton(
+                    label: 'Remove',
+                    icon: Icons.delete_outline_rounded,
+                    foregroundColor: AppColors.error,
+                    borderColor: AppColors.error.withValues(alpha: 0.4),
                     onPressed: _isUploading ? null : _removeVideo,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.redAccent,
-                      side: BorderSide(
-                        color: Colors.redAccent.withOpacity(0.4),
-                      ),
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                    ),
-                    icon: const Icon(Icons.delete_outline, size: 18),
-                    label: const Text('Remove'),
                   ),
                 ),
               ],
@@ -1360,76 +1538,27 @@ class _HomeScreenState extends State<HomeScreen> {
 
           const SizedBox(height: 14),
 
-          // Upload Video Button
-          if (!_isUploaded) ...[
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: _isUploading ? null : _uploadVideoToCloudinary,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.greenAccent.shade700,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    elevation: 2,
-                  ),
-                  icon: _isUploading
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ),
-                        )
-                      : const Icon(Icons.cloud_upload_rounded),
-                  label: Text(
-                    _isUploading
-                        ? 'UPLOADING (${(_uploadProgress * 100).toInt()}%)...'
-                        : 'UPLOAD TO CLOUDINARY',
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 1.1,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-
-          const SizedBox(height: 12),
-
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
-            child: SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: _isUploaded ? _openCurrentReview : null,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.greenAccent.shade700,
-                  foregroundColor: Colors.white,
-                  disabledBackgroundColor: const Color(0xFF1E293B),
-                  disabledForegroundColor: Colors.white38,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-                icon: const Icon(Icons.sports_cricket),
-                label: Text(
-                  _isUploaded ? 'REVIEW BATTING' : 'UPLOAD VIDEO TO ANALYZE',
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 1.0,
-                  ),
-                ),
-              ),
+            child: _GradientActionButton(
+              label: _isUploading
+                  ? 'UPLOADING (${(_uploadProgress * 100).toInt()}%)...'
+                  : _isUploaded
+                  ? 'ANALYZE VIDEO'
+                  : 'UPLOAD VIDEO',
+              icon: _isUploaded
+                  ? Icons.auto_awesome_rounded
+                  : Icons.cloud_upload_rounded,
+              isLoading: _isUploading,
+              gradientColors: _isUploaded
+                  ? const [AppColors.cyan, AppColors.primaryAccent]
+                  : const [AppColors.blue, AppColors.cyan],
+              foregroundColor: Colors.white,
+              onPressed: _isUploading || _isProcessingVideo
+                  ? null
+                  : _isUploaded
+                  ? _openCurrentReview
+                  : _uploadVideoToCloudinary,
             ),
           ),
         ],
@@ -1437,13 +1566,172 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _buildMetricCard({
+    required String label,
+    required String value,
+    required String detail,
+    required IconData icon,
+    required Color accent,
+  }) {
+    return AppCard(
+      padding: const EdgeInsets.all(13),
+      borderRadius: 16,
+      borderColor: accent.withValues(alpha: 0.3),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.13),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icon, color: accent, size: 20),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.textSecondary,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.55,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.textPrimary,
+                    fontSize: 21,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                Text(
+                  detail,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.textSecondary,
+                    fontSize: 9.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLatestSessionCard(
+    QueryDocumentSnapshot<Map<String, dynamic>> document,
+  ) {
+    final data = document.data();
+    final fileName =
+        data['filename'] as String? ??
+        data['fileName'] as String? ??
+        'Batting Session';
+    final videoId = data['videoId'] as String? ?? document.id;
+    final videoUrl =
+        data['secure_url'] as String? ?? data['videoUrl'] as String? ?? '';
+    final rawAnalysis = data['analysis'];
+    final analysis = rawAnalysis is Map
+        ? Map<String, dynamic>.from(rawAnalysis)
+        : null;
+    final score = analysis?['score'];
+    final status = data['status'] as String? ?? 'uploaded';
+    final scoreColor = score is num ? AppColors.primaryAccent : AppColors.cyan;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SectionHeader(
+          title: 'Latest Session',
+          subtitle: 'Continue your batting review',
+        ),
+        const SizedBox(height: 10),
+        AppCard(
+          padding: const EdgeInsets.all(14),
+          borderRadius: 16,
+          borderColor: AppColors.cyan.withValues(alpha: 0.35),
+          onTap: videoUrl.isEmpty
+              ? null
+              : () => _openReview(
+                  videoId: videoId,
+                  videoUrl: videoUrl,
+                  fileName: fileName,
+                  initial: analysisInitialFromFirestore(data),
+                ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(11),
+                decoration: BoxDecoration(
+                  color: AppColors.cyan.withValues(alpha: 0.13),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(
+                  Icons.play_circle_fill_rounded,
+                  color: AppColors.cyan,
+                  size: 25,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${_formatSessionDate(data['uploadedAt'])}  •  ${status.toUpperCase()}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              StatusPill(
+                label: score is num ? 'SCORE ${score.toInt()}/5' : 'REVIEW',
+                color: scoreColor,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   // Recent Analyses Section connected to Firestore
   Widget _buildRecentAnalysesSection(String? userId) {
     if (userId == null) {
-      return _buildEmptyState(0);
+      return _buildEmptyState();
     }
 
-    return StreamBuilder<QuerySnapshot>(
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
       stream: FirebaseFirestore.instance
           .collection('users')
           .doc(userId)
@@ -1452,170 +1740,235 @@ class _HomeScreenState extends State<HomeScreen> {
           .snapshots(),
       builder: (context, snapshot) {
         if (snapshot.hasError) {
-          return Text(
-            'Could not load sessions: ${snapshot.error}',
-            style: const TextStyle(color: Colors.redAccent),
+          return AppCard(
+            borderColor: AppColors.error.withValues(alpha: 0.45),
+            backgroundColor: AppColors.error.withValues(alpha: 0.1),
+            child: Text(
+              'Could not load sessions: ${snapshot.error}',
+              style: const TextStyle(color: AppColors.error),
+            ),
+          );
+        }
+
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !snapshot.hasData) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(
+              child: CircularProgressIndicator(
+                color: AppColors.cyan,
+                strokeWidth: 2.5,
+              ),
+            ),
           );
         }
 
         final docs = snapshot.data?.docs ?? [];
         final count = docs.length;
+        final scores = <double>[];
+        for (final document in docs) {
+          final analysis = document.data()['analysis'];
+          if (analysis is Map && analysis['score'] is num) {
+            scores.add((analysis['score'] as num).toDouble());
+          }
+        }
+        final averageScore = scores.isEmpty
+            ? null
+            : scores.reduce((total, score) => total + score) / scores.length;
+        final averagePercent = averageScore == null
+            ? null
+            : (averageScore * 20).round().clamp(0, 100);
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
-                  'Recent Analyses',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
+                Expanded(
+                  child: _buildMetricCard(
+                    label: 'SESSIONS',
+                    value: '$count',
+                    detail: count == 1 ? 'video uploaded' : 'videos uploaded',
+                    icon: Icons.video_library_outlined,
+                    accent: AppColors.cyan,
                   ),
                 ),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.05),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    '$count session${count == 1 ? '' : 's'}',
-                    style: const TextStyle(color: Colors.white60, fontSize: 12),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _buildMetricCard(
+                    label: 'AVG SCORE',
+                    value: averagePercent == null ? '—' : '$averagePercent',
+                    detail: averagePercent == null
+                        ? 'No scored reviews'
+                        : 'out of 100',
+                    icon: Icons.insights_rounded,
+                    accent: AppColors.primaryAccent,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 14),
+            if (docs.isNotEmpty) ...[
+              const SizedBox(height: AppSpacing.lg),
+              _buildLatestSessionCard(docs.first),
+            ],
+            const SizedBox(height: AppSpacing.lg),
+            SectionHeader(
+              title: 'Recent Sessions',
+              subtitle: 'Tap any clip to review its batting metrics',
+              trailing: StatusPill(
+                label: '$count SESSION${count == 1 ? '' : 'S'}',
+                color: AppColors.purple,
+              ),
+            ),
+            if (widget.onOpenRecent != null && count > 0) ...[
+              const SizedBox(height: 6),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: widget.onOpenRecent,
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: const Icon(Icons.arrow_forward_rounded, size: 16),
+                  label: const Text('View all sessions'),
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
             if (count == 0)
-              _buildEmptyState(0)
+              _buildEmptyState()
             else
-              ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: docs.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 10),
-                itemBuilder: (context, index) {
-                  final data =
-                      docs[index].data() as Map<String, dynamic>? ?? {};
-                  // Read filename with fallback for both camelCase and lowercase
-                  final fileName =
-                      data['filename'] as String? ??
-                      data['fileName'] as String? ??
-                      'Batting Session';
-                  final durationSec = data['duration'] as num? ?? 0;
-                  final status = data['status'] as String? ?? 'uploaded';
-                  final publicId = data['public_id'] as String? ?? '';
-                  final videoUrl =
-                      data['secure_url'] as String? ??
-                      data['videoUrl'] as String? ??
-                      '';
-                  final videoId = data['videoId'] as String? ?? docs[index].id;
-                  final analysis = data['analysis'] is Map
-                      ? Map<String, dynamic>.from(data['analysis'] as Map)
-                      : null;
-                  final score = analysis?['score'];
+              Column(
+                children: [
+                  for (var index = 0; index < docs.length; index++) ...[
+                    if (index > 0) const SizedBox(height: 10),
+                    Builder(
+                      builder: (context) {
+                        final data = docs[index].data();
+                        final fileName =
+                            data['filename'] as String? ??
+                            data['fileName'] as String? ??
+                            'Batting Session';
+                        final durationSec = data['duration'] as num? ?? 0;
+                        final status = data['status'] as String? ?? 'uploaded';
+                        final publicId = data['public_id'] as String? ?? '';
+                        final videoUrl =
+                            data['secure_url'] as String? ??
+                            data['videoUrl'] as String? ??
+                            '';
+                        final videoId =
+                            data['videoId'] as String? ?? docs[index].id;
+                        final analysis = data['analysis'] is Map
+                            ? Map<String, dynamic>.from(data['analysis'] as Map)
+                            : null;
+                        final score = analysis?['score'];
+                        final hasScore = score is num;
+                        final badgeColor = hasScore
+                            ? AppColors.primaryAccent
+                            : AppColors.cyan;
 
-                  return Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(14),
-                      onTap: () => _openReview(
-                        videoId: videoId,
-                        videoUrl: videoUrl,
-                        fileName: fileName,
-                        analysis: analysis,
-                      ),
-                      child: Container(
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF0F172A),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: Colors.white.withOpacity(0.06),
+                        return AppCard(
+                          padding: const EdgeInsets.all(14),
+                          borderRadius: 16,
+                          onTap: () => _openReview(
+                            videoId: videoId,
+                            videoUrl: videoUrl,
+                            fileName: fileName,
+                            initial: analysisInitialFromFirestore(data),
                           ),
-                        ),
-                        child: Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: Colors.green.withOpacity(0.15),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: const Icon(
-                                Icons.sports_cricket,
-                                color: Colors.greenAccent,
-                                size: 22,
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    fileName,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 14,
-                                    ),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Row(
-                                    children: [
-                                      Text(
-                                        '${durationSec.toInt()}s duration',
-                                        style: const TextStyle(
-                                          color: Colors.white54,
-                                          fontSize: 12,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      const Text(
-                                        '•',
-                                        style: TextStyle(color: Colors.white38),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Text(
-                                        score is num
-                                            ? 'SCORE ${score.toInt()}/5'
-                                            : status.toUpperCase(),
-                                        style: const TextStyle(
-                                          color: Colors.greenAccent,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
+                          child: Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(11),
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      badgeColor.withValues(alpha: 0.22),
+                                      AppColors.blue.withValues(alpha: 0.14),
                                     ],
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
                                   ),
-                                  if (publicId.isNotEmpty) ...[
-                                    const SizedBox(height: 2),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: badgeColor.withValues(alpha: 0.35),
+                                  ),
+                                ),
+                                child: Icon(
+                                  Icons.sports_cricket_rounded,
+                                  color: badgeColor,
+                                  size: 22,
+                                ),
+                              ),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
                                     Text(
-                                      'Cloudinary: $publicId',
-                                      style: TextStyle(
-                                        color: Colors.white.withOpacity(0.35),
-                                        fontSize: 10,
+                                      fileName,
+                                      style: const TextStyle(
+                                        color: AppColors.textPrimary,
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 14.5,
                                       ),
                                       overflow: TextOverflow.ellipsis,
                                     ),
+                                    const SizedBox(height: 5),
+                                    Wrap(
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      spacing: 8,
+                                      runSpacing: 4,
+                                      children: [
+                                        Text(
+                                          '${durationSec.toInt()}s duration',
+                                          style: const TextStyle(
+                                            color: AppColors.textSecondary,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                        StatusPill(
+                                          label: hasScore
+                                              ? 'SCORE ${score.toInt()}/5'
+                                              : status.toUpperCase(),
+                                          color: badgeColor,
+                                        ),
+                                      ],
+                                    ),
+                                    if (publicId.isNotEmpty) ...[
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        'Cloudinary: $publicId',
+                                        style: TextStyle(
+                                          color: AppColors.textSecondary
+                                              .withValues(alpha: 0.65),
+                                          fontSize: 10.5,
+                                        ),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ],
                                   ],
-                                ],
+                                ),
                               ),
-                            ),
-                          ],
-                        ),
-                      ),
+                              const SizedBox(width: 8),
+                              Icon(
+                                Icons.arrow_forward_ios_rounded,
+                                color: badgeColor,
+                                size: 16,
+                              ),
+                            ],
+                          ),
+                        );
+                      },
                     ),
-                  );
-                },
+                  ],
+                ],
               ),
           ],
         );
@@ -1623,46 +1976,172 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildEmptyState(int count) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 36),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0F172A),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withOpacity(0.06)),
-      ),
+  Widget _buildEmptyState() {
+    return AppCard(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 34),
+      borderRadius: 18,
       child: Column(
         children: [
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.03),
+              color: AppColors.purple.withValues(alpha: 0.12),
               shape: BoxShape.circle,
+              border: Border.all(
+                color: AppColors.purple.withValues(alpha: 0.3),
+              ),
             ),
             child: const Icon(
               Icons.analytics_outlined,
-              size: 44,
-              color: Colors.white38,
+              size: 40,
+              color: AppColors.purple,
             ),
           ),
           const SizedBox(height: 14),
           const Text(
             'No Analyses Yet',
             style: TextStyle(
-              color: Colors.white,
+              color: AppColors.textPrimary,
               fontSize: 16,
-              fontWeight: FontWeight.w600,
+              fontWeight: FontWeight.w700,
             ),
           ),
           const SizedBox(height: 6),
           const Text(
             'Upload your batting clip to see AI shot analysis, posture breakdowns, and metrics here.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white38, fontSize: 13, height: 1.4),
+            style: TextStyle(
+              color: AppColors.textSecondary,
+              fontSize: 13,
+              height: 1.45,
+            ),
           ),
         ],
       ),
     );
+  }
+}
+
+class _GradientActionButton extends StatelessWidget {
+  const _GradientActionButton({
+    required this.label,
+    required this.icon,
+    required this.gradientColors,
+    required this.onPressed,
+    this.isLoading = false,
+    this.foregroundColor = AppColors.background,
+  });
+
+  final String label;
+  final IconData icon;
+  final List<Color> gradientColors;
+  final VoidCallback? onPressed;
+  final bool isLoading;
+  final Color foregroundColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = onPressed == null;
+
+    return SizedBox(
+      width: double.infinity,
+      height: 52,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: disabled ? AppColors.surfaceElevated : null,
+          gradient: disabled
+              ? null
+              : LinearGradient(
+                  colors: gradientColors,
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                ),
+        ),
+        child: ElevatedButton(
+          onPressed: onPressed,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.transparent,
+            shadowColor: Colors.transparent,
+            disabledBackgroundColor: Colors.transparent,
+            foregroundColor: foregroundColor,
+            disabledForegroundColor: AppColors.textSecondary,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (isLoading) ...[
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.2,
+                    color: foregroundColor,
+                  ),
+                ),
+                const SizedBox(width: 10),
+              ] else ...[
+                Icon(icon, size: 20),
+                const SizedBox(width: 8),
+              ],
+              Flexible(
+                child: Text(
+                  label,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.8,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DashedRoundedBorderPainter extends CustomPainter {
+  const _DashedRoundedBorderPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const strokeWidth = 1.5;
+    final borderRect = Rect.fromLTWH(
+      strokeWidth / 2,
+      strokeWidth / 2,
+      size.width - strokeWidth,
+      size.height - strokeWidth,
+    );
+    final borderPath = Path()
+      ..addRRect(
+        RRect.fromRectAndRadius(borderRect, const Radius.circular(15)),
+      );
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth;
+
+    for (final metric in borderPath.computeMetrics()) {
+      var distance = 0.0;
+      while (distance < metric.length) {
+        final dashEnd = (distance + 7).clamp(0.0, metric.length).toDouble();
+        canvas.drawPath(metric.extractPath(distance, dashEnd), paint);
+        distance += 12;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedRoundedBorderPainter oldDelegate) {
+    return oldDelegate.color != color;
   }
 }

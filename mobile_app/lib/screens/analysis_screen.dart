@@ -1,4 +1,3 @@
-
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -6,6 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:video_player/video_player.dart';
+
+import '../analysis_api_response.dart';
+import '../analysis_firestore_data.dart';
+import '../backend_config.dart';
+import '../theme/app_theme.dart';
+import '../widgets/sports_ui_widgets.dart';
 
 /// Average of the three 1–5 batting scores.
 int battingScore(int stance, int stroke, int posture) {
@@ -33,8 +38,57 @@ class AnalysisScreen extends StatefulWidget {
 }
 
 class _AnalysisScreenState extends State<AnalysisScreen> {
-  // Change this IP if your PC's Wi-Fi IP changes.
-  static const String apiBaseUrl = 'http://192.168.100.6:8000';
+  static const List<_MovementMetricSpec> _movementMetricSpecs = [
+    _MovementMetricSpec(
+      key: 'shoulder_line_tilt',
+      label: 'Shoulder line tilt',
+      unit: '°',
+      maxScale: 90,
+      accentColor: AppColors.cyan,
+    ),
+    _MovementMetricSpec(
+      key: 'hip_line_tilt',
+      label: 'Hip line tilt',
+      unit: '°',
+      maxScale: 90,
+      accentColor: AppColors.purple,
+    ),
+    _MovementMetricSpec(
+      key: 'left_knee_angle',
+      label: 'Left knee angle',
+      unit: '°',
+      maxScale: 180,
+      accentColor: AppColors.primaryAccent,
+    ),
+    _MovementMetricSpec(
+      key: 'right_knee_angle',
+      label: 'Right knee angle',
+      unit: '°',
+      maxScale: 180,
+      accentColor: AppColors.blue,
+    ),
+    _MovementMetricSpec(
+      key: 'head_offset',
+      label: 'Head offset',
+      unit: '× shoulder width',
+      maxScale: 5,
+      accentColor: AppColors.orange,
+    ),
+    _MovementMetricSpec(
+      key: 'left_wrist_distance',
+      label: 'Left wrist reach',
+      unit: '× shoulder width',
+      maxScale: 5,
+      accentColor: AppColors.cyan,
+    ),
+    _MovementMetricSpec(
+      key: 'right_wrist_distance',
+      label: 'Right wrist reach',
+      unit: '× shoulder width',
+      maxScale: 5,
+      accentColor: AppColors.purple,
+    ),
+  ];
 
   late final TextEditingController _notesController;
 
@@ -109,9 +163,7 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
   Future<void> _analyzeVideo() async {
     if (widget.videoUrl.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('No video URL is available.'),
-        ),
+        const SnackBar(content: Text('No video URL is available.')),
       );
       return;
     }
@@ -141,7 +193,7 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
       // Step 2: Prepare multipart request for FastAPI.
       final request = http.MultipartRequest(
         'POST',
-        Uri.parse('$apiBaseUrl/analyze-video'),
+        BackendConfig.endpoint('analyze-video'),
       );
 
       request.files.add(
@@ -178,15 +230,7 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
       }
 
       // Step 4: Decode AI analysis result.
-      final decoded = jsonDecode(response.body);
-
-      if (decoded is! Map<String, dynamic>) {
-        throw Exception('Invalid response received from AI backend.');
-      }
-
-      if (decoded['status'] != 'success') {
-        throw Exception('Backend could not complete the analysis.');
-      }
+      final decoded = AnalysisApiResponse.parseSuccessful(response.body);
 
       if (!mounted) return;
 
@@ -210,7 +254,7 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('AI analysis failed: $e'),
-          backgroundColor: Colors.redAccent.shade700,
+          backgroundColor: Colors.redAccent,
         ),
       );
     } finally {
@@ -229,22 +273,15 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
     final stroke = _stroke.round();
     final posture = _posture.round();
 
-    final Map<String, dynamic> data = {
-      'status': 'analyzed',
-      'analysis': {
-        'stance': stance,
-        'stroke': stroke,
-        'posture': posture,
-        'score': battingScore(stance, stroke, posture),
-        'notes': _notesController.text.trim(),
-        'analyzedAt': FieldValue.serverTimestamp(),
-      },
-    };
-
-    // Save AI results separately from the manual review.
-    if (_aiAnalysis != null) {
-      data['aiAnalysis'] = _aiAnalysis!;
-    }
+    final data = buildAnalysisSaveData(
+      stance: stance,
+      stroke: stroke,
+      posture: posture,
+      score: battingScore(stance, stroke, posture),
+      notes: _notesController.text.trim(),
+      analyzedAt: FieldValue.serverTimestamp(),
+      aiAnalysis: _aiAnalysis,
+    );
 
     try {
       await FirebaseFirestore.instance
@@ -272,100 +309,59 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
     }
   }
 
-  Widget _buildAIResults() {
-    final analysis = _aiAnalysis;
+  Map<String, dynamic>? _asStringMap(dynamic value) {
+    if (value is Map<String, dynamic>) return value;
+    if (value is Map) return Map<String, dynamic>.from(value);
+    return null;
+  }
 
-    if (analysis == null) {
-      return const SizedBox.shrink();
+  double? _poseDetectionRatio(Map<String, dynamic> analysis) {
+    final validation = _asStringMap(analysis['pose_validation']);
+    final reportedRatio = validation?['detection_ratio'];
+    if (reportedRatio is num) {
+      return reportedRatio.toDouble().clamp(0.0, 1.0).toDouble();
     }
 
-    final movement = analysis['movement_analysis'];
+    final detectedFrames = analysis['pose_detected_frames'];
+    final sampledFrames = analysis['sampled_frames'];
+    if (detectedFrames is num && sampledFrames is num && sampledFrames > 0) {
+      return (detectedFrames / sampledFrames).clamp(0.0, 1.0).toDouble();
+    }
 
-    return Container(
-      margin: const EdgeInsets.only(top: 20),
+    return null;
+  }
+
+  Widget _buildNoAIResultCard() {
+    return AppCard(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF172338),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.greenAccent.withOpacity(0.4)),
-      ),
-      child: Column(
+      borderRadius: 16,
+      child: const Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
-            children: [
-              Icon(
-                Icons.auto_awesome,
-                color: Colors.greenAccent,
-              ),
-              SizedBox(width: 8),
-              Text(
-                'AI ANALYSIS RESULTS',
-                style: TextStyle(
-                  color: Colors.greenAccent,
-                  fontSize: 17,
-                  fontWeight: FontWeight.bold,
+          Icon(Icons.info_outline_rounded, color: AppColors.cyan, size: 21),
+          SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'AI report not run yet',
+                  style: TextStyle(
+                    color: AppColors.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-
-          _resultItem(
-            'Video duration',
-            '${analysis['duration_seconds'] ?? 'N/A'} seconds',
-          ),
-
-          _resultItem(
-            'Total frames',
-            '${analysis['total_frames'] ?? 'N/A'}',
-          ),
-
-          _resultItem(
-            'Sampled frames',
-            '${analysis['sampled_frames'] ?? 'N/A'}',
-          ),
-
-          _resultItem(
-            'Pose detected',
-            '${analysis['pose_detected_frames'] ?? 'N/A'}',
-          ),
-
-          const SizedBox(height: 12),
-
-          const Text(
-            'Movement analysis',
-            style: TextStyle(
-              color: Colors.greenAccent,
-              fontWeight: FontWeight.bold,
-              fontSize: 15,
-            ),
-          ),
-
-          const SizedBox(height: 8),
-
-          if (movement is Map)
-            Text(
-              const JsonEncoder.withIndent('  ').convert(movement),
-              style: const TextStyle(
-                color: Colors.white70,
-                fontSize: 12,
-                height: 1.5,
-              ),
-            )
-          else
-            const Text(
-              'No movement details available.',
-              style: TextStyle(color: Colors.white70),
-            ),
-
-          const SizedBox(height: 12),
-
-          Text(
-            'Backend message: ${analysis['message'] ?? 'Analysis completed'}',
-            style: const TextStyle(
-              color: Colors.white54,
-              fontSize: 12,
+                SizedBox(height: 5),
+                Text(
+                  'Run the video through the analysis backend to view its measured movement data.',
+                  style: TextStyle(
+                    color: AppColors.textSecondary,
+                    fontSize: 12,
+                    height: 1.45,
+                  ),
+                ),
+              ],
             ),
           ),
         ],
@@ -373,25 +369,466 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
     );
   }
 
-  Widget _resultItem(String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+  Widget _buildReportStat({
+    required String label,
+    required String value,
+    required Color accent,
+    required IconData icon,
+  }) {
+    return AppCard(
+      padding: const EdgeInsets.all(12),
+      borderRadius: 15,
+      borderColor: accent.withValues(alpha: 0.3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            label,
-            style: const TextStyle(color: Colors.white70),
-          ),
+          Icon(icon, size: 17, color: accent),
+          const SizedBox(height: 9),
           Text(
             value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: accent,
+              fontSize: 17,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            label,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.bold,
+              color: AppColors.textSecondary,
+              fontSize: 10,
+              height: 1.25,
             ),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildAIResults() {
+    final analysis = _aiAnalysis;
+    if (analysis == null) return _buildNoAIResultCard();
+
+    final movement = _asStringMap(analysis['movement_analysis']);
+    final validation = _asStringMap(analysis['pose_validation']);
+    final ratio = _poseDetectionRatio(analysis);
+    final detectedFrames = analysis['pose_detected_frames'];
+    final sampledFrames = analysis['sampled_frames'];
+    final totalFrames = analysis['total_frames'];
+    final fps = analysis['fps'];
+    final duration = analysis['duration_seconds'];
+    final cricketVerified = validation?['cricket_verified'] == true;
+    final reportMessage = validation?['message'] ?? analysis['message'];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SectionHeader(
+          title: 'AI Analysis Report',
+          subtitle: 'Measured results returned by the analysis backend',
+          trailing: StatusPill(
+            label: cricketVerified ? 'CRICKET VERIFIED' : 'POSE DATA ONLY',
+            color: cricketVerified ? AppColors.secondaryAccent : AppColors.cyan,
+          ),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        AppCard(
+          padding: const EdgeInsets.all(14),
+          borderRadius: 15,
+          borderColor: AppColors.orange.withValues(alpha: 0.35),
+          backgroundColor: AppColors.orange.withValues(alpha: 0.07),
+          child: const Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                Icons.info_outline_rounded,
+                color: AppColors.orange,
+                size: 19,
+              ),
+              SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  'Measured pose and movement data only. Shot recognition and AI coaching are not implemented yet; these approximate measurements are not technique grades.',
+                  style: TextStyle(
+                    color: AppColors.textSecondary,
+                    fontSize: 12,
+                    height: 1.45,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        AppCard(
+          padding: const EdgeInsets.all(18),
+          borderRadius: 20,
+          borderColor: AppColors.purple.withValues(alpha: 0.45),
+          gradient: LinearGradient(
+            colors: [
+              AppColors.blue.withValues(alpha: 0.32),
+              AppColors.purple.withValues(alpha: 0.28),
+              AppColors.surface,
+            ],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const StatusPill(
+                      label: 'MOVEMENT ANALYSIS',
+                      color: AppColors.cyan,
+                      icon: Icons.auto_awesome_rounded,
+                    ),
+                    const SizedBox(height: 13),
+                    const Text(
+                      'Analysis complete',
+                      style: TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      movement?['frames_analyzed'] is num
+                          ? '${movement!['frames_analyzed']} frames measured'
+                          : 'Backend movement measurements are ready.',
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 12,
+                        height: 1.4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (ratio != null) ...[
+                const SizedBox(width: 12),
+                ScoreRingIndicator(
+                  progress: ratio,
+                  valueText: '${(ratio * 100).round()}%',
+                  label: 'POSE DETECTED',
+                  size: 90,
+                  strokeWidth: 7,
+                  accentColor: AppColors.primaryAccent,
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        Row(
+          children: [
+            Expanded(
+              child: _buildReportStat(
+                label: 'VIDEO DURATION',
+                value: duration is num
+                    ? '${duration.toStringAsFixed(1)}s'
+                    : '—',
+                accent: AppColors.cyan,
+                icon: Icons.timer_outlined,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _buildReportStat(
+                label: 'SAMPLED FRAMES',
+                value: sampledFrames?.toString() ?? '—',
+                accent: AppColors.purple,
+                icon: Icons.filter_frames_outlined,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _buildReportStat(
+                label: 'POSE FRAMES',
+                value: detectedFrames?.toString() ?? '—',
+                accent: AppColors.primaryAccent,
+                icon: Icons.accessibility_new_rounded,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: AppSpacing.sm),
+        Row(
+          children: [
+            Expanded(
+              child: _buildReportStat(
+                label: 'TOTAL VIDEO FRAMES',
+                value: totalFrames?.toString() ?? '—',
+                accent: AppColors.blue,
+                icon: Icons.movie_filter_outlined,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _buildReportStat(
+                label: 'FRAME RATE',
+                value: fps is num ? '${fps.toStringAsFixed(1)} fps' : '—',
+                accent: AppColors.orange,
+                icon: Icons.speed_rounded,
+              ),
+            ),
+          ],
+        ),
+        if (reportMessage is String && reportMessage.isNotEmpty) ...[
+          const SizedBox(height: AppSpacing.md),
+          AppCard(
+            padding: const EdgeInsets.all(14),
+            borderRadius: 15,
+            backgroundColor: AppColors.surfaceElevated,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(
+                  Icons.notes_rounded,
+                  size: 18,
+                  color: AppColors.cyan,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    reportMessage,
+                    style: const TextStyle(
+                      color: AppColors.textSecondary,
+                      fontSize: 12,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (movement != null) ...[
+          const SizedBox(height: AppSpacing.xl),
+          _buildMovementSection(movement),
+        ],
+        const SizedBox(height: AppSpacing.xl),
+        _buildTechniqueSection(),
+        const SizedBox(height: AppSpacing.xl),
+        _buildRecommendationsSection(),
+      ],
+    );
+  }
+
+  Widget _buildMovementSection(Map<String, dynamic> movement) {
+    final measurements = _asStringMap(movement['measurements']);
+    final cards = <Widget>[];
+
+    if (measurements != null) {
+      for (final spec in _movementMetricSpecs) {
+        final values = _asStringMap(measurements[spec.key]);
+        final average = values?['average'];
+        final minimum = values?['minimum'];
+        final maximum = values?['maximum'];
+        if (average is! num || minimum is! num || maximum is! num) continue;
+
+        cards.add(
+          MetricRangeBar(
+            label: spec.label,
+            average: average.toDouble(),
+            minimum: minimum.toDouble(),
+            maximum: maximum.toDouble(),
+            unit: spec.unit,
+            maxScale: spec.maxScale,
+            accentColor: spec.accentColor,
+          ),
+        );
+      }
+    }
+
+    final footMovement = _buildFootMovementCards(movement['foot_movement']);
+    final note = movement['note'];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SectionHeader(
+          title: 'Posture & Movement',
+          subtitle: 'Approximate 2D pose measurements from this video',
+        ),
+        const SizedBox(height: AppSpacing.md),
+        if (cards.isEmpty)
+          const UnavailableFeatureCard(
+            title: 'No movement measurements',
+            description:
+                'The backend did not return summary values for this video.',
+            icon: Icons.query_stats_rounded,
+          )
+        else
+          for (final card in cards) ...[
+            card,
+            const SizedBox(height: AppSpacing.sm),
+          ],
+        ...footMovement,
+        if (note is String && note.isNotEmpty) ...[
+          const SizedBox(height: AppSpacing.sm),
+          AppCard(
+            padding: const EdgeInsets.all(14),
+            borderRadius: 15,
+            borderColor: AppColors.orange.withValues(alpha: 0.3),
+            backgroundColor: AppColors.orange.withValues(alpha: 0.06),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(
+                  Icons.info_outline_rounded,
+                  size: 18,
+                  color: AppColors.orange,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    note,
+                    style: const TextStyle(
+                      color: AppColors.textSecondary,
+                      fontSize: 12,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  List<Widget> _buildFootMovementCards(dynamic rawMovement) {
+    final movement = _asStringMap(rawMovement);
+    if (movement == null) return [];
+
+    final cards = <Widget>[];
+    for (final side in const ['left', 'right']) {
+      final values = _asStringMap(movement[side]);
+      if (values == null) continue;
+
+      final total = values['total_shoulder_widths'];
+      final valid = values['valid_segments'];
+      final skipped = values['skipped_segments'];
+      if (total is! num && valid is! num && skipped is! num) continue;
+
+      cards.add(
+        AppCard(
+          margin: const EdgeInsets.only(bottom: AppSpacing.sm),
+          padding: const EdgeInsets.all(14),
+          borderRadius: 15,
+          backgroundColor: AppColors.surfaceElevated,
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(9),
+                decoration: BoxDecoration(
+                  color: AppColors.cyan.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: const Icon(
+                  Icons.directions_walk_rounded,
+                  color: AppColors.cyan,
+                  size: 19,
+                ),
+              ),
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${side[0].toUpperCase()}${side.substring(1)} foot movement',
+                      style: const TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      [
+                        if (valid is num) '${valid.toInt()} valid segments',
+                        if (skipped is num) '${skipped.toInt()} skipped',
+                      ].join(' • '),
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (total is num)
+                Text(
+                  '${total.toStringAsFixed(2)}×',
+                  style: const TextStyle(
+                    color: AppColors.cyan,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+    return cards;
+  }
+
+  Widget _buildTechniqueSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SectionHeader(
+          title: 'Strengths & Areas to Improve',
+          subtitle: 'Technique judgments are not returned by this backend',
+        ),
+        const SizedBox(height: AppSpacing.md),
+        const UnavailableFeatureCard(
+          title: 'Strengths',
+          description: 'No evaluated batting strengths are included in the analysis response.',
+          icon: Icons.thumb_up_alt_outlined,
+        ),
+        const SizedBox(height: AppSpacing.sm),
+        const UnavailableFeatureCard(
+          title: 'Areas to improve',
+          description: 'No technique weaknesses are returned, so this report does not infer corrections from pose estimates.',
+          icon: Icons.tune_rounded,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRecommendationsSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SectionHeader(
+          title: 'Recommendations & Practice',
+          subtitle: 'Coaching content based on available analysis data',
+        ),
+        const SizedBox(height: AppSpacing.md),
+        const UnavailableFeatureCard(
+          title: 'Recommendations',
+          description: 'Personalized batting recommendations are not included in the current backend response.',
+          icon: Icons.lightbulb_outline_rounded,
+        ),
+        const SizedBox(height: AppSpacing.sm),
+        const UnavailableFeatureCard(
+          title: 'Practice drills',
+          description: 'The current backend does not generate training drills or video suggestions.',
+          icon: Icons.sports_cricket_rounded,
+        ),
+      ],
     );
   }
 
@@ -400,6 +837,280 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
     _notesController.dispose();
     _controller?.dispose();
     super.dispose();
+  }
+
+  Widget _buildReportHeader() {
+    final reportReady = _aiAnalysis != null;
+
+    return AppCard(
+      padding: const EdgeInsets.all(16),
+      borderRadius: 18,
+      child: Row(
+        children: [
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [
+                  AppColors.blue.withValues(alpha: 0.3),
+                  AppColors.purple.withValues(alpha: 0.3),
+                ],
+              ),
+              borderRadius: BorderRadius.circular(13),
+            ),
+            child: const Icon(
+              Icons.analytics_outlined,
+              color: AppColors.cyan,
+              size: 23,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'ANALYSIS REPORT',
+                  style: TextStyle(
+                    color: AppColors.textSecondary,
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  widget.fileName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          StatusPill(
+            label: reportReady ? 'READY' : 'VIDEO',
+            color: reportReady ? AppColors.primaryAccent : AppColors.cyan,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVideoCard(VideoPlayerController? controller, bool ready) {
+    return AppCard(
+      padding: const EdgeInsets.all(14),
+      borderRadius: 18,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SectionHeader(
+            title: 'Session Video',
+            subtitle: 'Review the clip before analyzing',
+            trailing: StatusPill(
+              label: 'PLAYBACK',
+              color: AppColors.cyan,
+              icon: Icons.play_circle_outline_rounded,
+            ),
+          ),
+          const SizedBox(height: 14),
+          if (_playerError != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(15),
+              decoration: BoxDecoration(
+                color: AppColors.orange.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: AppColors.orange.withValues(alpha: 0.3),
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(
+                    Icons.videocam_off_outlined,
+                    color: AppColors.orange,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      _playerError!,
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 12,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (!ready || controller == null)
+            Container(
+              height: 190,
+              decoration: BoxDecoration(
+                color: AppColors.surfaceElevated,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: const Center(
+                child: CircularProgressIndicator(
+                  color: AppColors.cyan,
+                  strokeWidth: 2.5,
+                ),
+              ),
+            )
+          else
+            ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: Colors.black,
+                  border: Border.all(color: AppColors.border),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Column(
+                  children: [
+                    AspectRatio(
+                      aspectRatio: controller.value.aspectRatio > 0
+                          ? controller.value.aspectRatio
+                          : 16 / 9,
+                      child: VideoPlayer(controller),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: VideoProgressIndicator(
+                        controller,
+                        allowScrubbing: true,
+                        padding: const EdgeInsets.symmetric(vertical: 9),
+                        colors: const VideoProgressColors(
+                          playedColor: AppColors.primaryAccent,
+                          bufferedColor: Colors.white24,
+                          backgroundColor: AppColors.border,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () {
+                        setState(() {
+                          if (controller.value.isPlaying) {
+                            controller.pause();
+                          } else {
+                            controller.play();
+                          }
+                        });
+                      },
+                      icon: Icon(
+                        controller.value.isPlaying
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        color: AppColors.cyan,
+                      ),
+                      label: Text(
+                        controller.value.isPlaying
+                            ? 'Pause video'
+                            : 'Play video',
+                        style: const TextStyle(color: AppColors.cyan),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildManualReview(int score) {
+    return AppCard(
+      padding: const EdgeInsets.all(18),
+      borderRadius: 20,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Manual Batting Review',
+                      style: TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    SizedBox(height: 4),
+                    Text(
+                      'Self-ratings for stance, stroke and posture; this score is not AI-generated.',
+                      style: TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              ScoreRingIndicator(
+                progress: score / 5,
+                valueText: '$score/5',
+                label: 'YOUR SCORE',
+                size: 82,
+                strokeWidth: 7,
+                accentColor: AppColors.primaryAccent,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          const Divider(),
+          _ScoreSlider(
+            label: 'Stance',
+            value: _stance,
+            onChanged: (value) => setState(() => _stance = value),
+          ),
+          _ScoreSlider(
+            label: 'Stroke',
+            value: _stroke,
+            onChanged: (value) => setState(() => _stroke = value),
+          ),
+          _ScoreSlider(
+            label: 'Posture',
+            value: _posture,
+            onChanged: (value) => setState(() => _posture = value),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _notesController,
+            maxLines: 4,
+            style: const TextStyle(color: AppColors.textPrimary),
+            decoration: const InputDecoration(
+              labelText: 'Review notes',
+              hintText: 'Add your observations from this session',
+              alignLabelWithHint: true,
+            ),
+          ),
+          const SizedBox(height: AppSpacing.md),
+          PrimaryActionButton(
+            label: 'SAVE REVIEW',
+            icon: Icons.save_outlined,
+            isLoading: _saving,
+            loadingLabel: 'SAVING REVIEW...',
+            onPressed: _saving ? null : _save,
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -414,240 +1125,88 @@ class _AnalysisScreenState extends State<AnalysisScreen> {
     final ready = controller != null && controller.value.isInitialized;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0A0F1D),
-
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0F172A),
-        foregroundColor: Colors.white,
-        title: const Text('Batting review'),
-      ),
-
+      backgroundColor: AppColors.background,
+      appBar: AppBar(title: const Text('Analysis Report')),
       body: SafeArea(
         child: ListView(
-          padding: const EdgeInsets.all(20),
+          physics: const BouncingScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(
+            AppSpacing.lg,
+            AppSpacing.md,
+            AppSpacing.lg,
+            AppSpacing.xl,
+          ),
           children: [
-            Text(
-              widget.fileName,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-              ),
+            _buildReportHeader(),
+            const SizedBox(height: AppSpacing.md),
+            _buildVideoCard(controller, ready),
+            const SizedBox(height: AppSpacing.md),
+            PrimaryActionButton(
+              label: 'RUN AI MOVEMENT ANALYSIS',
+              icon: Icons.auto_awesome_rounded,
+              isLoading: _analyzing,
+              loadingLabel: 'ANALYZING VIDEO...',
+              onPressed: _analyzing ? null : _analyzeVideo,
             ),
-
-            const SizedBox(height: 8),
-
-            const Text(
-              'Watch your batting video and analyze your movement using AI. You can also add your own review.',
-              style: TextStyle(
-                color: Colors.white70,
-                height: 1.4,
-              ),
-            ),
-
-            const SizedBox(height: 16),
-
-            if (_playerError != null)
-              Text(
-                _playerError!,
-                style: const TextStyle(color: Colors.amberAccent),
-              )
-            else if (!ready)
-              const SizedBox(
-                height: 180,
-                child: Center(
-                  child: CircularProgressIndicator(
-                    color: Colors.greenAccent,
-                  ),
-                ),
-              )
-            else
-              ClipRRect(
-                borderRadius: BorderRadius.circular(14),
-                child: Column(
+            if (_analyzing) ...[
+              const SizedBox(height: AppSpacing.sm),
+              const AppCard(
+                padding: EdgeInsets.all(13),
+                child: Row(
                   children: [
-                    AspectRatio(
-                      aspectRatio: controller.value.aspectRatio > 0
-                          ? controller.value.aspectRatio
-                          : 16 / 9,
-                      child: VideoPlayer(controller),
+                    Icon(
+                      Icons.hourglass_top_rounded,
+                      color: AppColors.cyan,
+                      size: 18,
                     ),
-
-                    VideoProgressIndicator(
-                      controller,
-                      allowScrubbing: true,
-                      colors: const VideoProgressColors(
-                        playedColor: Colors.greenAccent,
-                        bufferedColor: Colors.white24,
-                        backgroundColor: Colors.white12,
-                      ),
-                    ),
-
-                    TextButton.icon(
-                      onPressed: () {
-                        setState(() {
-                          if (controller.value.isPlaying) {
-                            controller.pause();
-                          } else {
-                            controller.play();
-                          }
-                        });
-                      },
-                      icon: Icon(
-                        controller.value.isPlaying
-                            ? Icons.pause
-                            : Icons.play_arrow,
-                        color: Colors.greenAccent,
-                      ),
-                      label: Text(
-                        controller.value.isPlaying ? 'Pause' : 'Play',
-                        style: const TextStyle(
-                          color: Colors.greenAccent,
+                    SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        'Processing the video with the movement analysis backend.',
+                        style: TextStyle(
+                          color: AppColors.textSecondary,
+                          fontSize: 12,
                         ),
                       ),
                     ),
                   ],
                 ),
               ),
-
-            const SizedBox(height: 20),
-
-            // AI analysis button.
-            ElevatedButton.icon(
-              onPressed: _analyzing ? null : _analyzeVideo,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.greenAccent.shade700,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 16),
-              ),
-              icon: _analyzing
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
+            ],
+            if (_aiError != null) ...[
+              const SizedBox(height: AppSpacing.sm),
+              AppCard(
+                padding: const EdgeInsets.all(14),
+                borderRadius: 15,
+                borderColor: AppColors.error.withValues(alpha: 0.4),
+                backgroundColor: AppColors.error.withValues(alpha: 0.08),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.error_outline_rounded,
+                      color: AppColors.error,
+                      size: 19,
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        _aiError!,
+                        style: const TextStyle(
+                          color: AppColors.textPrimary,
+                          fontSize: 12,
+                          height: 1.4,
+                        ),
                       ),
-                    )
-                  : const Icon(Icons.auto_awesome),
-              label: Text(
-                _analyzing ? 'ANALYZING VIDEO...' : 'ANALYZE WITH AI',
-                style: const TextStyle(
-                  fontWeight: FontWeight.bold,
+                    ),
+                  ],
                 ),
               ),
-            ),
-
-            if (_analyzing)
-              const Padding(
-                padding: EdgeInsets.only(top: 12),
-                child: Text(
-                  'Please wait. Your video is being processed.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white70),
-                ),
-              ),
-
-            if (_aiError != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: Text(
-                  _aiError!,
-                  style: const TextStyle(color: Colors.redAccent),
-                ),
-              ),
-
-            // AI results.
+            ],
+            const SizedBox(height: AppSpacing.xl),
             _buildAIResults(),
-
-            const SizedBox(height: 24),
-
-            const Divider(color: Colors.white24),
-
-            const SizedBox(height: 12),
-
-            const Text(
-              'MANUAL BATTING REVIEW',
-              style: TextStyle(
-                color: Colors.greenAccent,
-                fontWeight: FontWeight.bold,
-                fontSize: 16,
-              ),
-            ),
-
-            const SizedBox(height: 12),
-
-            Text(
-              'Overall $score / 5',
-              style: const TextStyle(
-                color: Colors.greenAccent,
-                fontSize: 20,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-
-            _ScoreSlider(
-              label: 'Stance',
-              value: _stance,
-              onChanged: (value) => setState(() => _stance = value),
-            ),
-
-            _ScoreSlider(
-              label: 'Stroke',
-              value: _stroke,
-              onChanged: (value) => setState(() => _stroke = value),
-            ),
-
-            _ScoreSlider(
-              label: 'Posture',
-              value: _posture,
-              onChanged: (value) => setState(() => _posture = value),
-            ),
-
-            const SizedBox(height: 8),
-
-            TextField(
-              controller: _notesController,
-              maxLines: 4,
-              style: const TextStyle(color: Colors.white),
-              decoration: const InputDecoration(
-                labelText: 'Notes',
-                alignLabelWithHint: true,
-                labelStyle: TextStyle(color: Colors.white70),
-                enabledBorder: OutlineInputBorder(
-                  borderSide: BorderSide(color: Colors.white24),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderSide: BorderSide(
-                    color: Colors.greenAccent,
-                  ),
-                ),
-              ),
-            ),
-
-            const SizedBox(height: 20),
-
-            ElevatedButton.icon(
-              onPressed: _saving ? null : _save,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.greenAccent.shade700,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              icon: _saving
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
-                      ),
-                    )
-                  : const Icon(Icons.save_outlined),
-              label: Text(
-                _saving ? 'SAVING...' : 'SAVE REVIEW',
-              ),
-            ),
+            const SizedBox(height: AppSpacing.xl),
+            _buildManualReview(score),
           ],
         ),
       ),
@@ -676,7 +1235,7 @@ class _ScoreSlider extends StatelessWidget {
           Text(
             '$label  ${value.round()}/5',
             style: const TextStyle(
-              color: Colors.white,
+              color: AppColors.textPrimary,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -685,7 +1244,8 @@ class _ScoreSlider extends StatelessWidget {
             min: 1,
             max: 5,
             divisions: 4,
-            activeColor: Colors.greenAccent,
+            activeColor: AppColors.cyan,
+            inactiveColor: AppColors.border,
             label: '${value.round()}',
             onChanged: onChanged,
           ),
@@ -693,4 +1253,20 @@ class _ScoreSlider extends StatelessWidget {
       ),
     );
   }
+}
+
+class _MovementMetricSpec {
+  const _MovementMetricSpec({
+    required this.key,
+    required this.label,
+    required this.unit,
+    required this.maxScale,
+    required this.accentColor,
+  });
+
+  final String key;
+  final String label;
+  final String unit;
+  final double maxScale;
+  final Color accentColor;
 }

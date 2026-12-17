@@ -1,6 +1,7 @@
 
 import os
 import tempfile
+from pathlib import Path
 
 import cv2
 from fastapi import FastAPI, UploadFile, File, HTTPException
@@ -10,13 +11,39 @@ from movement_analyzer import (
     analyze_movement,
     validate_batting_video
 )
+from video_validator import validate_uploaded_video
 
 
 app = FastAPI(
     title="Batting Analyzer API",
     description="Backend API for AI-powered cricket batting analysis",
-    version="1.2.0"
+    version="1.3.0"
 )
+
+
+async def _store_upload(file: UploadFile):
+    suffix = Path(file.filename or "").suffix.lower() or ".bin"
+    temp_path = None
+    complete = False
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=suffix,
+        ) as temp_file:
+            temp_path = temp_file.name
+
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                temp_file.write(chunk)
+
+        complete = True
+        return temp_path
+    finally:
+        if not complete and temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
 
 
 @app.get("/")
@@ -32,37 +59,47 @@ def health_check():
     return {"status": "healthy"}
 
 
+@app.post("/validate-video")
+async def validate_video(file: UploadFile = File(...)):
+    temp_path = None
+
+    try:
+        temp_path = await _store_upload(file)
+        validation = validate_uploaded_video(temp_path)
+        return {
+            "status": "accepted" if validation["valid"] else "rejected",
+            "filename": Path(file.filename or "video").name,
+            "validation": validation,
+            "message": validation["message"],
+        }
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+        await file.close()
+
+
 @app.post("/analyze-video")
 async def analyze_video(file: UploadFile = File(...)):
-
-    if not file.content_type or not file.content_type.startswith("video/"):
-        raise HTTPException(
-            status_code=400,
-            detail="Please upload a valid video file."
-        )
 
     temp_path = None
     cap = None
     detector = None
 
     try:
-        # Save uploaded video temporarily.
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=".mp4"
-        ) as temp_file:
+        temp_path = await _store_upload(file)
 
-            temp_path = temp_file.name
+        # Revalidate on the backend; the mobile validation result is not trusted.
+        validation = validate_uploaded_video(temp_path)
 
-            while True:
-                chunk = await file.read(1024 * 1024)
+        if not validation["valid"]:
+            return {
+                "status": "rejected",
+                "filename": file.filename,
+                "validation": validation,
+                "message": validation["message"]
+            }
 
-                if not chunk:
-                    break
-
-                temp_file.write(chunk)
-
-        # Open video.
+        # STEP 2: Open verified video.
         cap = cv2.VideoCapture(temp_path)
 
         if not cap.isOpened():
@@ -72,6 +109,7 @@ async def analyze_video(file: UploadFile = File(...)):
             )
 
         fps = cap.get(cv2.CAP_PROP_FPS)
+
         total_frames = int(
             cap.get(cv2.CAP_PROP_FRAME_COUNT)
         )
@@ -90,7 +128,7 @@ async def analyze_video(file: UploadFile = File(...)):
                 detail="Video must not exceed 2 minutes."
             )
 
-        # Initialize pose detector.
+        # STEP 3: Initialize pose detector.
         detector = PoseDetector()
 
         sampled_frames = 0
@@ -136,33 +174,30 @@ async def analyze_video(file: UploadFile = File(...)):
                     "landmarks": pose_result["landmarks"]
                 })
 
-        # DAY 6: Validate pose-data quality.
-        validation = validate_batting_video(
+        # STEP 4: Validate pose-data quality.
+        pose_validation = validate_batting_video(
             pose_frames,
             sampled_frames
         )
 
-        # Reject videos with insufficient pose data.
-        if not validation["valid"]:
+        if not pose_validation["valid"]:
             return {
                 "status": "rejected",
                 "filename": file.filename,
-                "duration_seconds": round(duration, 2),
-                "sampled_frames": sampled_frames,
-                "pose_detected_frames": detected_frames,
-                "pose_not_detected_frames": (
-                    sampled_frames - detected_frames
-                ),
-                "validation": validation,
-                "message": validation["message"]
+                "validation": pose_validation,
+                "message": pose_validation["message"]
             }
 
-        # DAY 5: Analyze movement after validation.
+        pose_validation["cricket_verified"] = True
+        pose_validation["message"] = (
+            "Cricket batting activity passed video and pose-quality checks."
+        )
+
+        # STEP 5: Analyze movement.
         movement_results = analyze_movement(
             pose_frames
         )
 
-        # Return complete analysis.
         return {
             "status": "success",
             "filename": file.filename,
@@ -174,12 +209,13 @@ async def analyze_video(file: UploadFile = File(...)):
             "pose_not_detected_frames": (
                 sampled_frames - detected_frames
             ),
-            "validation": validation,
+            "registered_video_validation": validation,
+            "pose_validation": pose_validation,
             "pose_frames": pose_frames,
             "movement_analysis": movement_results,
             "message": (
-                "Human pose data passed quality validation. "
-                "Cricket batting activity has NOT been verified."
+                "Cricket batting video passed conservative activity "
+                "and pose quality checks."
             )
         }
 
