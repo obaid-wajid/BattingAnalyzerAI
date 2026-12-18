@@ -76,7 +76,8 @@ def summarize(values):
     return {
         "average": round(mean(values), 2),
         "minimum": round(min(values), 2),
-        "maximum": round(max(values), 2)
+        "maximum": round(max(values), 2),
+        "count": len(values),
     }
 
 
@@ -95,7 +96,8 @@ def validate_batting_video(pose_frames, sampled_frames):
         else 0
     )
 
-    # Require at least 3 detected frames.
+    # A few usable frames can still produce measurements; missed poses are
+    # excluded rather than treated as evidence that the video is invalid.
     if detected_frames < 3:
         return {
             "valid": False,
@@ -105,19 +107,7 @@ def validate_batting_video(pose_frames, sampled_frames):
                 "Please upload a clearer video showing a person."
             ),
             "detected_frames": detected_frames,
-            "detection_ratio": round(detection_ratio, 2)
-        }
-
-    # Require at least 35% pose detection.
-    if detection_ratio < 0.35:
-        return {
-            "valid": False,
-            "status": "poor_pose_detection",
-            "message": (
-                "The person's body could not be detected consistently. "
-                "Please upload a clearer, full-body video."
-            ),
-            "detected_frames": detected_frames,
+            "sampled_frames": sampled_frames,
             "detection_ratio": round(detection_ratio, 2)
         }
 
@@ -125,10 +115,13 @@ def validate_batting_video(pose_frames, sampled_frames):
         "valid": True,
         "status": "pose_data_available",
         "message": (
-            "Human movement data is available. "
-            "Cricket batting activity has not yet been verified."
+            f"Movement measurements are based on {detected_frames} of "
+            f"{sampled_frames} sampled frames. Frames without a detected "
+            "pose are excluded. Cricket batting activity has not yet been "
+            "verified."
         ),
         "detected_frames": detected_frames,
+        "sampled_frames": sampled_frames,
         "detection_ratio": round(detection_ratio, 2),
         "cricket_verified": False
     }
@@ -150,6 +143,7 @@ def analyze_movement(pose_frames):
     }
 
     for frame_index, frame in enumerate(pose_frames):
+        sample_index = frame.get("sample_index", frame_index)
         landmarks = frame.get("landmarks", [])
 
         nose = get_point(landmarks, "nose")
@@ -233,12 +227,12 @@ def analyze_movement(pose_frames):
         if shoulder_width:
             if left_ankle:
                 ankle_positions["left"].append(
-                    (frame_index, left_ankle, shoulder_width)
+                    (sample_index, left_ankle, shoulder_width)
                 )
 
             if right_ankle:
                 ankle_positions["right"].append(
-                    (frame_index, right_ankle, shoulder_width)
+                    (sample_index, right_ankle, shoulder_width)
                 )
 
     # Calculate normalized foot movement.

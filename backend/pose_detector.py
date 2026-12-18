@@ -1,8 +1,11 @@
 
 
+import logging
 import os
 import cv2
 import mediapipe as mp
+
+logger = logging.getLogger(__name__)
 
 MODEL_PATH = os.path.join(
     os.path.dirname(__file__),
@@ -69,6 +72,12 @@ class PoseDetector:
         )
 
         self.last_timestamp_ms = -1
+        self._logged_input = False
+
+        logger.info(
+            "PoseLandmarker initialized: detection_confidence=0.5 "
+            "presence_confidence=0.5 tracking_confidence=0.5"
+        )
 
     def detect_pose(self, frame, timestamp_ms):
 
@@ -91,6 +100,17 @@ class PoseDetector:
             frame,
             cv2.COLOR_BGR2RGB
         )
+
+        if not self._logged_input:
+            logger.info(
+                "Pose input prepared: bgr_shape=%s bgr_dtype=%s "
+                "rgb_shape=%s rgb_dtype=%s",
+                frame.shape,
+                frame.dtype,
+                rgb_frame.shape,
+                rgb_frame.dtype,
+            )
+            self._logged_input = True
 
         mp_image = mp.Image(
             image_format=mp.ImageFormat.SRGB,

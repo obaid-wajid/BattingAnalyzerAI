@@ -78,6 +78,40 @@ def check_readable_video(file_path):
         cap.release()
 
 
+def get_video_metadata(cap):
+    orientation = None
+    orientation_auto = None
+
+    if hasattr(cv2, "CAP_PROP_ORIENTATION_META"):
+        orientation = cap.get(cv2.CAP_PROP_ORIENTATION_META)
+    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+        orientation_auto = cap.get(cv2.CAP_PROP_ORIENTATION_AUTO)
+
+    return {
+        "fps": cap.get(cv2.CAP_PROP_FPS),
+        "total_frames": cap.get(cv2.CAP_PROP_FRAME_COUNT),
+        "width": cap.get(cv2.CAP_PROP_FRAME_WIDTH),
+        "height": cap.get(cv2.CAP_PROP_FRAME_HEIGHT),
+        "orientation_metadata": orientation,
+        "orientation_auto": orientation_auto,
+    }
+
+
+def build_video_sample_indices(total_frames, fps):
+    if total_frames <= 0 or not math.isfinite(fps) or fps <= 0:
+        return []
+
+    frame_interval = max(1, round(fps / VALIDATION_SAMPLE_RATE))
+    if math.ceil(total_frames / frame_interval) > MAX_VALIDATION_SAMPLES:
+        frame_interval = math.ceil(total_frames / MAX_VALIDATION_SAMPLES)
+
+    frame_indices = list(range(0, total_frames, frame_interval))
+    if frame_indices[-1] != total_frames - 1:
+        frame_indices.append(total_frames - 1)
+
+    return frame_indices
+
+
 @lru_cache(maxsize=1)
 def _load_activity_classifier():
     if not os.path.isfile(ACTIVITY_MODEL_PATH):
@@ -210,8 +244,9 @@ def validate_uploaded_video(file_path):
             "The video could not be decoded. Choose a valid supported video.",
         )
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    reported_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    metadata = get_video_metadata(cap)
+    fps = metadata["fps"]
+    reported_frames = metadata["total_frames"]
 
     if (
         not math.isfinite(fps)
@@ -241,6 +276,20 @@ def validate_uploaded_video(file_path):
             "Video must not exceed 2 minutes.",
             duration_seconds=round(duration, 2),
         )
+
+    logger.info(
+        "Video validation metadata: bytes=%d fps=%.3f frames=%d "
+        "duration_seconds=%.3f dimensions=%dx%d orientation_metadata=%s "
+        "orientation_auto=%s",
+        file_size,
+        fps,
+        total_frames,
+        duration,
+        round(metadata["width"]),
+        round(metadata["height"]),
+        metadata["orientation_metadata"],
+        metadata["orientation_auto"],
+    )
 
     try:
         uploaded_hash = calculate_sha256(path)
@@ -281,28 +330,37 @@ def validate_uploaded_video(file_path):
             "uploaded; try again after the validation service is restored.",
         )
 
-    frame_interval = max(1, round(fps / VALIDATION_SAMPLE_RATE))
-    if math.ceil(total_frames / frame_interval) > MAX_VALIDATION_SAMPLES:
-        frame_interval = math.ceil(total_frames / MAX_VALIDATION_SAMPLES)
-
-    frame_indices = list(range(0, total_frames, frame_interval))
-    if frame_indices[-1] != total_frames - 1:
-        frame_indices.append(total_frames - 1)
+    frame_indices = build_video_sample_indices(total_frames, fps)
+    logger.info(
+        "Video validation sampling: samples=%d first_indices=%s "
+        "last_indices=%s",
+        len(frame_indices),
+        frame_indices[:5],
+        frame_indices[-5:],
+    )
 
     decoded_frames = 0
     pose_detected_frames = 0
     feature_rows = []
-    decode_failed = False
+    decode_failures = []
 
     try:
         for frame_index in frame_indices:
             if not cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index):
-                decode_failed = True
+                decode_failures.append((frame_index, "seek"))
+                logger.warning(
+                    "Video validation could not seek to sampled frame %d",
+                    frame_index,
+                )
                 continue
 
             success, frame = cap.read()
             if not success or frame is None or frame.size == 0:
-                decode_failed = True
+                decode_failures.append((frame_index, "read"))
+                logger.warning(
+                    "Video validation could not decode sampled frame %d",
+                    frame_index,
+                )
                 continue
 
             decoded_frames += 1
@@ -339,8 +397,15 @@ def validate_uploaded_video(file_path):
     if (
         decoded_frames < 3
         or decode_ratio < 0.8
-        or decode_failed
+        or decode_failures
     ):
+        logger.warning(
+            "Video validation decode incomplete: decoded=%d requested=%d "
+            "failures=%s",
+            decoded_frames,
+            len(frame_indices),
+            decode_failures[:10],
+        )
         return _invalid(
             "corrupted_or_unsupported_video",
             "The video could not be decoded consistently. It may be damaged "
